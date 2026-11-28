@@ -472,7 +472,7 @@ def ok_git(args, cwd):
     if i >= len(args) or args[i] not in GIT_READ:
         return False
     verb, rest = args[i], args[i + 1:]
-    if any(git_option_dangerous(a) for a in rest) or "--show-signature" in rest or git_config_runs_helpers(eff):
+    if any(git_option_dangerous(a) for a in rest) or "--show-signature" in rest or git_config_runs_helpers(eff) or os.path.exists(os.path.join(eff, ".gitmodules")):  # a submodule's own config is not read here
         return False
     if verb == "branch":
         takes_pattern = ("--contains", "--merged", "--no-merged", "--list", "-l")
@@ -674,6 +674,9 @@ def judge(argv, cwd, state):
     return False
 
 
+SIMPLE_NAME = re.compile(r"^[A-Z][A-Z0-9]{0,5}$|^[a-z]$")
+SHELL_SPECIAL = {"REPLY", "RANDOM", "LINENO", "TMOUT", "LINES", "MAIL", "WATCH", "TZ", "SECONDS", "COLUMNS", "HOSTNAME", "UID", "EUID", "GID", "PPID", "SHLVL", "ARGC",
+                 "OPTARG", "OPTIND", "LANG", "TERM", "USER", "ENV", "HOME", "PATH", "IFS", "PWD", "SHELL", "ZDOTDIR", "TMPDIR", "NULLCMD", "PAGER", "EDITOR"}
 PROTECTED_VAR = re.compile(r"^(HOME|PATH|CDPATH|FPATH|MANPATH|MODULE_PATH|IFS|SHELL|ENV|BASH_ENV|PS[0-9]|PROMPT|PROMPT_COMMAND|GLOBIGNORE|FIGNORE|GIT_|GH_|GITHUB_|LD_|DYLD_|PYTHON|PYTEST_|CARGO_|RUST|RIPGREP|RTK_|NODE_|NPM_|PAGER|EDITOR|VISUAL|LESS|TMPDIR|XDG_|LC_|LANG|OLDPWD|PWD|SSH_|AWS_|AZURE_|GOOGLE_|CLOUDSDK|DOCKER_|KUBE|SSL_|CURL_|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|BROWSER|HIST|ZDOT|ZSH|BASH|USER|LOGNAME|TERM)", re.I)
 KILLERS = {"pkill", "killall", "kill"}
 WORKTREE_MUTATING = {"add", "remove", "prune", "move", "lock", "unlock", "repair"}
@@ -750,6 +753,9 @@ def _classify(src, cwd):
             if any(t[0] == "redir" for t in seg) and not all(redir_ok(t[1], t[2], t[3], c) for c in cwds for t in seg if t[0] == "redir"):
                 failed = failed or (False, "redirect")
             words = [t for t in seg if t[0] == "word"]
+            if not words:  # zsh runs $READNULLCMD/$NULLCMD (a pager) on a bare `< file`
+                failed = failed or (False, "redirect without a command")
+                continue
             seg_words = [expand_word(w, vars_) for w in words]
             while seg_words and seg_words[0] in STRUCT_PREFIX:
                 if seg_words[0] == "if":
@@ -769,7 +775,7 @@ def _classify(src, cwd):
                     failed = failed or (False, "fi args")
                 continue
             if first == "for":
-                if len(seg_words) < 3 or seg_words[2] != "in" or not NAME.fullmatch(seg_words[1]) or seg_words[1] in os.environ or PROTECTED_VAR.match(seg_words[1]):
+                if len(seg_words) < 3 or seg_words[2] != "in" or not NAME.fullmatch(seg_words[1]) or seg_words[1] in os.environ or PROTECTED_VAR.match(seg_words[1]) or not SIMPLE_NAME.match(seg_words[1]) or seg_words[1] in SHELL_SPECIAL:
                     failed = failed or (False, "for")
                     continue
                 loopvars.add(seg_words[1])
@@ -780,7 +786,7 @@ def _classify(src, cwd):
             if all(ASSIGN.match(w) for w in seg_words):
                 for w in seg_words:
                     m = ASSIGN.match(w)
-                    if m.group(1) in loopvars or m.group(1) in os.environ or PROTECTED_VAR.match(m.group(1)):
+                    if m.group(1) in loopvars or m.group(1) in os.environ or PROTECTED_VAR.match(m.group(1)) or not SIMPLE_NAME.match(m.group(1)) or m.group(1) in SHELL_SPECIAL:
                         failed = failed or (False, "assign to an existing or protected variable")
                     else:
                         vars_[m.group(1)] = tilde(m.group(2))
@@ -898,6 +904,10 @@ def decide(event):
         path = tin.get("file_path")
         if not isinstance(path, str) or not path:
             return None, "no-path"
+        rp = os.path.realpath(os.path.join(cwd, tilde(path)))
+        ch = os.path.join(os.path.realpath(HOME), ".claude")
+        if re.match(re.escape(ch) + r"/(projects/[^/]+/memory/|skills/|agents/|commands/|rules/|CLAUDE\.md$|RTK\.md$)", rp) and "/.." not in path:
+            return True, "native-read-claude-docs"  # memory notes, skills, agents and rules are documentation, not credentials
         try:
             secret_hit(tilde(path), cwd)
         except SecretRead:
