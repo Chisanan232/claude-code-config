@@ -767,8 +767,8 @@ def _classify(src, cwd):
                     failed = failed or (False, "redirect without a command")
                 continue
             first = seg_words[0]
-            if has_redir and first in ("done", "fi"):
-                failed = failed or (False, "redirect on a block end")
+            if has_redir and (first in ("done", "fi", "for", "cd") or all(ASSIGN.match(w) for w in seg_words)):
+                failed = failed or (False, "redirect on a structure word, cd or assignment-only segment")  # no command runs: zsh would run its null command
                 continue
             if first == "done":
                 closed += 1

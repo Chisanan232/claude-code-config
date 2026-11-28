@@ -38,6 +38,8 @@ ALLOW = [
     "find . -name '*.py' -type f | wc -l", "jq .a /tmp/x.json", "diff -u README.md /tmp/x", "python3 %s/scripts/memory-admission.py check --weight heavy" % MV,
 ]
 FALLTHROUGH = [
+    "A=1 <README.md; echo", "echo; A=1 <README.md", "A=1 <README.md && echo", "A=1 <README.md | cat", "A=1; B=2 <README.md; echo", "if true; then A=1 <README.md; fi",
+    "cd /tmp <README.md; echo", "for x in a <README.md; do echo; done",
     "if true; then <README.md; fi", "if true; then echo; else <README.md; fi", "if <README.md; then echo; fi", "if true; then echo; elif <README.md; then echo; fi",
     "until <README.md; do sleep 1; done", "while true; do <README.md; done", "if ! <README.md; then echo; fi", "if true; then true; fi <README.md", "for x in a; do echo; done <README.md",
     "READNULLCMD=sh; echo hi; < README.md", "NULLCMD=sh; echo hi; < README.md", "echo hi; < README.md", "MY_LOG=x; echo $MY_LOG", "REPLY=1; ls", "for MY_LOG in a; do echo hi; done",
