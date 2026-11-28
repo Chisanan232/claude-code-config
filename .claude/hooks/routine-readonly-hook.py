@@ -761,9 +761,15 @@ def _classify(src, cwd):
                 if seg_words[0] == "if":
                     ifs += 1
                 seg_words.pop(0)
+            has_redir = any(t[0] == "redir" for t in seg)
             if not seg_words:
+                if has_redir:  # `then < file`, `do < file`: still a null command
+                    failed = failed or (False, "redirect without a command")
                 continue
             first = seg_words[0]
+            if has_redir and first in ("done", "fi"):
+                failed = failed or (False, "redirect on a block end")
+                continue
             if first == "done":
                 closed += 1
                 if len(seg_words) > 1:
