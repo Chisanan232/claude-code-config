@@ -906,7 +906,7 @@ def decide(event):
             return None, "no-path"
         rp = os.path.realpath(os.path.join(cwd, tilde(path)))
         ch = os.path.join(os.path.realpath(HOME), ".claude")
-        if re.match(re.escape(ch) + r"/(projects/[^/]+/memory/|skills/|agents/|commands/|rules/|CLAUDE\.md$|RTK\.md$)", rp) and "/.." not in path:
+        if re.match(re.escape(ch) + r"/(projects/[^/]+/memory/|skills/|agents/|commands/|rules/|CLAUDE\.md$|RTK\.md$)", rp) and "/.." not in path and rp.endswith(".md") and not _SECRET_RE.search(rp):
             return True, "native-read-claude-docs"  # memory notes, skills, agents and rules are documentation, not credentials
         try:
             secret_hit(tilde(path), cwd)

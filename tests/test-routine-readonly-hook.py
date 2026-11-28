@@ -162,6 +162,8 @@ class OtherTools(unittest.TestCase):
         self.assertTrue(decide("Read", file_path=h + "/skills/x/SKILL.md"))
         self.assertTrue(decide("Read", file_path=h + "/projects/-Users-x/memory/MEMORY.md"))
         self.assertEqual(decide("Read", file_path=h + "/settings.json"), "ask")
+        self.assertEqual(decide("Read", file_path=h + "/skills/x/.env"), "ask")
+        self.assertNotEqual(decide("Read", file_path=h + "/skills/x/token.json"), True)
         self.assertEqual(decide("Read", file_path=h + "/skills/../settings.json"), "ask")
 
     def test_internal_and_jira(self):
