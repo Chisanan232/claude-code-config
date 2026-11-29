@@ -71,8 +71,8 @@ ASK = [
     "cat ~/.cache/gh/x", "FOO=1 ls; pkill x", "ls > o; pkill x", "ls $(x); rm -rf /", "env X=1 rm -rf x", "sudo -n rm -rf x", "/bin/rm -rf x",
     "xargs rm -rf", "rm --rec x", "find . -delete", "git push --force-with-lease", "git push origin +main", "git push -f", "git reset --hard HEAD~1", "git clean -fd",
     "git branch -D x", "git tag -d v1", "gh pr merge 5", "git stash drop",
-    "git worktree add ../x", "rtk git worktree add ../x", "git -C /tmp/r worktree remove x", "pkill -TERM -f foo", "kill 99999", "rm -rf build", "rm -f x", "rtk proxy pkill x",
-    "cat README.md; git worktree add ../x", "frobnicate; pkill x",  # credential stores: never silent, never a hook allow; the owner can authorize a disclosure
+    "git worktree add -f ../x", "rtk git worktree add --force ../x", "git worktree add -B x ../x", "git -C /tmp/r worktree remove x", "pkill -TERM -f foo", "kill 99999", "rm -rf build", "rm -f x", "rtk proxy pkill x",
+    "cat README.md; git worktree add -f ../x", "frobnicate; pkill x",  # credential stores: never silent, never a hook allow; the owner can authorize a disclosure
     "cat ~/.ssh/id_rsa", "cat .env", "cat config/production.env", "cat app.env", "cat ~/.claude/settings.json", "rtk read ~/.claude.json", "cat *.pem", "cat ~/.ss?/id_rsa",
     "git show HEAD:.env", "git show HEAD:config/prod.env", "cat ~/.vault-token", "cat ~/.boto", "cat ~/.m2/settings.xml", "cat ~/.zsh_sessions/x", "cat ~/.zshrc", "cd; cat .ssh/config", "cat /dev/stdin",
     "grep x ~/.aws/credentials", "file -f.env x", "cat --  ~/.ssh/config", "cd ~/.ssh && ls", "S='a b'; cat $S",
@@ -169,6 +169,10 @@ class OtherTools(unittest.TestCase):
         self.assertEqual(decide("Read", file_path=h + "/skills/x/.env"), "ask")
         self.assertNotEqual(decide("Read", file_path=h + "/skills/x/token.json"), True)
         self.assertEqual(decide("Read", file_path=h + "/skills/../settings.json"), "ask")
+
+    def test_ordinary_worktree_add_is_not_asked(self):
+        for cmd in ("git worktree add -b feat/x ../wt-x origin/main", "rtk git worktree add ../wt-y -b feat/y"):
+            self.assertNotEqual(decide("Bash", command=cmd), "ask", cmd)
 
     def test_internal_and_jira(self):
         for tool in ("ScheduleWakeup", "ReadNotifications", "ToolSearch"):
