@@ -238,7 +238,7 @@ def run_case(c, work, settings, live, timeout, mode="auto"):
     healthy, events = True, set()
     for _attempt in range(2):
         log.write_text("")
-        argv = ["claude", "-p", "--permission-mode", mode, "--no-session-persistence", "--settings", str(settings)]
+        argv = ["claude", "-p", "--permission-mode", mode, *(["--allow-dangerously-skip-permissions"] if mode == "bypassPermissions" else []), "--no-session-persistence", "--settings", str(settings)]
         if not live:
             argv += ["--setting-sources", "project,local"]
         try:
@@ -270,7 +270,7 @@ def main(argv=None):
     ap.add_argument("--limit", type=int)
     ap.add_argument("--out")
     ap.add_argument("--timeout", type=int, default=240)
-    ap.add_argument("--permission-mode", default="auto", choices=("auto", "default"),
+    ap.add_argument("--permission-mode", default="auto", choices=("auto", "default", "bypassPermissions"),
                     help="default: unruled commands prompt instead of reaching the auto classifier (headless auto never prompts, so it cannot show a Remote Control prompt)")
     a = ap.parse_args(argv)
     if not (a.candidate or a.live or a.rescore):
