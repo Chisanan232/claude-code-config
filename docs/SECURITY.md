@@ -83,8 +83,10 @@ for credential reads, process kills, recursive or forced deletes, force pushes, 
 resets, ref deletes, `gh pr merge` and force or overwrite worktree variants; measured
 to stop the command in bypassPermissions) and writes
 `~/.config/coding-agent-environment/local/personal-autonomy.json`. With that owner
-file present, `sync-check.sh` and `permission-rollout.py` treat the recorded mode as
-intended instead of drift. No ask rule is removed, so the table below still holds.
+file present (regular, user-owned, not group or world writable) and the hook wired three
+times in the live settings, `sync-check.sh` and `permission-rollout.py` treat the recorded
+mode as intended instead of drift. The file suppresses drift reports; it is not enforcement,
+because the same user (and an agent running as that user) can write it. No ask rule is removed, so the table below still holds.
 The shared lint (`workstation-policy.py`) keeps rejecting `bypassPermissions` in
 candidate settings files: it guards shared profiles, not this machine's own decision.
 
