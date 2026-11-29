@@ -707,7 +707,7 @@ INTERPRETERS = (r"bash|sh|zsh|dash|ksh|csh|tcsh|fish|eval|ssh|su|osascript|sourc
 WRAPPER_WORD = re.compile(r"(^|[;&|(`\s\"'\\])(\S*/)?(%s)(?=[\s;&|)\"'`]|$)" % INTERPRETERS)  # basename match: /bin/bash, \bash, "bash" all count
 HEREDOC_DATA = re.compile(r"<<-?\s*'(\w+)'")
 DEVNULL_HEREDOC = re.compile(r"^\s*cat\s+<<-?\s*'\w+'\s*>\s*/dev/null\s*$")  # a here-document discarded to /dev/null is only text
-SAFE_HEREDOC_LINE = re.compile(r"^\s*(rtk\s+)?(git|gh)\s")
+SAFE_HEREDOC_LINE = re.compile(r"^\s*(rtk\s+)?(git\s+(commit|tag|notes|merge)|gh\s+(pr|issue|release|gist))\s")  # no option before the verb: `git -c alias.x=!sh` would hand the body to a shell
 
 
 def strip_heredocs(src):
@@ -718,7 +718,7 @@ def strip_heredocs(src):
         ln = lines[i]
         out.append(ln); i += 1
         m = HEREDOC_DATA.search(ln)
-        if m and (DEVNULL_HEREDOC.match(ln) or SAFE_HEREDOC_LINE.match(ln)) and not re.search(r"[|;&`>]|\b(%s)\b" % INTERPRETERS, HEREDOC_DATA.sub("", DEVNULL_HEREDOC.sub("", ln)).replace("$(cat", "")):
+        if m and (DEVNULL_HEREDOC.match(ln) or SAFE_HEREDOC_LINE.match(ln)) and not re.search(r"[|;&`>]|\$\(|\$\{|(^|\s)\.(\s|$)|\b(%s)\b" % INTERPRETERS, HEREDOC_DATA.sub("", DEVNULL_HEREDOC.sub("", ln)).replace("$(cat", "")):
             end = next((k for k in range(i, len(lines)) if re.match(r"^[ \t]*" + re.escape(m.group(1)) + r"[ \t]*$", lines[k])), None)
             if end is not None:
                 i = end  # keep the terminator line itself
@@ -729,6 +729,8 @@ def strip_inert(src):
     """Text a shell never evaluates is data: safe-heredoc bodies, single-quoted strings, double-quoted strings without an expansion. A commit message that
     mentions `rm -rf` is not a delete. Any double-quoted expansion (`$` or a backtick) leaves quote state in doubt, so no quoted text is stripped."""
     src = strip_heredocs(src)
+    if re.search(r"<<-?\s*['\"\\\w]", src):
+        return src  # a heredoc survived (its consumer may run it): its body, quotes and all, stays live
     out, i, n = [], 0, len(src)
     while i < n:
         c = src[i]

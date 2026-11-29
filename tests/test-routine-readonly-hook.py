@@ -72,6 +72,8 @@ FALLTHROUGH = [
     "tree --output=/tmp/x", "file -C -m /tmp/x", "cd -", "cd -P x", "git branch newname", "git branch -f x", "awk 'BEGIN{ARGV[1]=\".env\"}1' README.md", "tree -I -o x", "echo a;; echo b",
 ]
 ASK = [
+    "git commit -m \"$(. /dev/stdin)\" <<'E'\npkill x\nE", "git commit -m \"$(sh)\" <<'E'\npkill x\nE",
+    "git -c alias.c='!python3' c <<'E'\nos.system('pkill x')\nE", "git -c alias.c='!lua' c <<'E'\nos.execute('pkill x')\nE",
     "python3 - <<'E'\nimport os;os.system('rm -rf ~')\nE", "node <<'E'\nexecSync('pkill x')\nE", "cat <<'E' | python3\nimport os;os.system('pkill x')\nE", '/bin/bash -c "pkill x"', '\\bash -c "pkill x"',
     'echo "$(echo "a")" ; pkill x ; echo "b"',
     'bash -c "rm -rf ~/x"', "sh -c 'git clean -fdx'", 'eval "rm -rf ~/x"', 'FOO=1 bash -c "rm -rf ~/x"', 'ssh h "rm -rf /"', "python3 -c \"import os;os.system('rm -rf ~')\"",
