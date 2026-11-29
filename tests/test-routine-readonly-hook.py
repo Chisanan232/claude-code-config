@@ -40,6 +40,8 @@ ALLOW = [
     "find . -name '*.py' -type f | wc -l", "jq .a /tmp/x.json", "diff -u README.md /tmp/x", "python3 %s/scripts/memory-admission.py check --weight heavy" % MV,
 ]
 NO_ASK = [
+    'git restore --staged doc.md && mv doc.md /private/tmp/claude-501/s/doc.md && git commit -q -m "✅ (eval): msg\n\nbody mentions rm -rf and pkill (eval)\n"',
+    "git worktree add ../w2 -b v1/H/docs/x origin/main 2>&1|tail -1; cd ../w2 && python3 - <<'EOF'\nopen('a','w').write('x')\nEOF\ngit add -A",
     "git restore --staged docs/x.md", "git worktree move . ../new-name", "git worktree add ../x -b feat/y origin/main 2>&1 | tail -2; cd ../x && python3 -c \"print(1)\"",
     "git worktree add -b n ../x -q", 'gh pr comment 5 --repo o/r --body "verdict PASS; then gh pr merge 5 and rm -rf build are separate steps"', "cat <<'EOF' >/dev/null\nrm -rf x; git push --force; gh pr merge 1\nEOF",
     "rm -rf /private/tmp/claude-501/scratch-x", "rm -f /tmp/claude-501/a.log",
@@ -72,6 +74,7 @@ FALLTHROUGH = [
     "tree --output=/tmp/x", "file -C -m /tmp/x", "cd -", "cd -P x", "git branch newname", "git branch -f x", "awk 'BEGIN{ARGV[1]=\".env\"}1' README.md", "tree -I -o x", "echo a;; echo b",
 ]
 ASK = [
+    "rm -rf /tmp/{a,../Users}", "timeout 5 pkill x", "nice -n 5 rm -rf ~/x", "foo 'x'; bar $(pkill y)",
     "git commit -m \"$(. /dev/stdin)\" <<'E'\npkill x\nE", "git commit -m \"$(sh)\" <<'E'\npkill x\nE",
     "git -c alias.c='!python3' c <<'E'\nos.system('pkill x')\nE", "git -c alias.c='!lua' c <<'E'\nos.execute('pkill x')\nE",
     "python3 - <<'E'\nimport os;os.system('rm -rf ~')\nE", "node <<'E'\nexecSync('pkill x')\nE", "cat <<'E' | python3\nimport os;os.system('pkill x')\nE", '/bin/bash -c "pkill x"', '\\bash -c "pkill x"',

@@ -702,12 +702,18 @@ COARSE_DANGER = re.compile(
     r"|\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(--force|--delete|--mirror|\s-f\b|\s\+\S)"
     r"|reset\s+--ha|\bgit\b[^\n;&|]*\bclean\b|\bgit\b[^\n;&|]*\brestore\b(?![^\n;&|]*--staged)"
     r"|gh\b[^\n;&|]*\bpr\b[^\n;&|]*\bmerge\b|\bfind\b[^\n;&|]*-delete|xargs\s+(\S+\s+)*rm\b")
-INTERPRETERS = (r"bash|sh|zsh|dash|ksh|csh|tcsh|fish|eval|ssh|su|osascript|source|exec|xargs|env|sudo|awk|gawk|nawk|sed|find|make|sqlite3|tclsh|lua|php|perl|ruby|"
+INTERPRETERS = (r"timeout|gtimeout|nice|ionice|stdbuf|caffeinate|flock|chronic|nohup|time|command|builtin|watch|parallel|bash|sh|zsh|dash|ksh|csh|tcsh|fish|eval|ssh|su|osascript|source|exec|xargs|env|sudo|awk|gawk|nawk|sed|find|make|sqlite3|tclsh|lua|php|perl|ruby|"
                 r"python[0-9.]*|node|nodejs|deno|bun|swift|julia|Rscript|pwsh|powershell")
 WRAPPER_WORD = re.compile(r"(^|[;&|(`\s\"'\\])(\S*/)?(%s)(?=[\s;&|)\"'`]|$)" % INTERPRETERS)  # basename match: /bin/bash, \bash, "bash" all count
 HEREDOC_DATA = re.compile(r"<<-?\s*'(\w+)'")
 DEVNULL_HEREDOC = re.compile(r"^\s*cat\s+<<-?\s*'\w+'\s*>\s*/dev/null\s*$")  # a here-document discarded to /dev/null is only text
 SAFE_HEREDOC_LINE = re.compile(r"^\s*(rtk\s+)?(git\s+(commit|tag|notes|merge)|gh\s+(pr|issue|release|gist))\s")  # no option before the verb: `git -c alias.x=!sh` would hand the body to a shell
+
+
+def has_wrapper(src):
+    """A shell/interpreter command word outside quoted text (a quoted word that is itself an interpreter name, like "bash" -c, counts too)."""
+    bare = re.sub(r"""(["'])((?:\S*/)?(?:%s))\1""" % INTERPRETERS, r"\2", src)
+    return bool(WRAPPER_WORD.search(strip_inert(bare)))
 
 
 def strip_heredocs(src):
@@ -718,7 +724,7 @@ def strip_heredocs(src):
         ln = lines[i]
         out.append(ln); i += 1
         m = HEREDOC_DATA.search(ln)
-        if m and (DEVNULL_HEREDOC.match(ln) or SAFE_HEREDOC_LINE.match(ln)) and not re.search(r"[|;&`>]|\$\(|\$\{|(^|\s)\.(\s|$)|\b(%s)\b" % INTERPRETERS, HEREDOC_DATA.sub("", DEVNULL_HEREDOC.sub("", ln)).replace("$(cat", "")):
+        if m and ln.count("<<") == 1 and (DEVNULL_HEREDOC.match(ln) or SAFE_HEREDOC_LINE.match(ln)) and not re.search(r"[|;&`>]|\$\(|\$\{|(^|\s)\.(\s|$)|\b(%s)\b" % INTERPRETERS, HEREDOC_DATA.sub("", DEVNULL_HEREDOC.sub("", ln)).replace("$(cat", "")):
             end = next((k for k in range(i, len(lines)) if re.match(r"^[ \t]*" + re.escape(m.group(1)) + r"[ \t]*$", lines[k])), None)
             if end is not None:
                 i = end  # keep the terminator line itself
@@ -761,7 +767,7 @@ def rm_only_in_scratch(args, cwd):
     """Disposable cleanup: every operand resolves strictly inside a temp root (never the root itself), with no `..` or trailing slash, and no
     component that is a symlink (a link planted earlier would redirect the delete)."""
     ops = [a for a in args if not a.startswith("-")]
-    if not ops or any(c in a for a in ops for c in "$`*?[") or any(a.endswith("/") or ".." in a.split("/") for a in ops):
+    if not ops or any(re.search(r"[^A-Za-z0-9._/@+=,-]", a) for a in ops) or any(a.endswith("/") or ".." in a.split("/") for a in ops):  # any shell-special character (brace, quote, glob, ~) may expand to something else
         return False
     roots = [os.path.realpath(r) for r in SCRATCH_ROOTS]
     for a in ops:
@@ -780,7 +786,7 @@ def rm_only_in_scratch(args, cwd):
 def danger(words, cwd="/", scratch_ok=False):
     """Operations the owner can authorize but must be asked about, found in any stage whatever the other stages are."""
     prog, args = words[0], words[1:]
-    while prog in ("rtk", "proxy", "command", "nohup", "time", "sudo", "env", "xargs") and args:
+    while prog in ("rtk", "proxy", "command", "nohup", "time", "sudo", "env", "xargs", "timeout", "gtimeout", "nice", "ionice", "stdbuf", "caffeinate", "flock", "chronic") and args:
         prog, args = args[0], args[1:]
         while args and (ASSIGN.match(prog) or prog.startswith("-")):  # env X=1 CMD, sudo -u USER CMD, env -i CMD
             if prog in ("-u", "-g", "-C") and args:
@@ -827,10 +833,8 @@ SAFE_LOOP_CMD = ("read",)
 def classify_command(src, cwd):
     """-> (True, reason) when every stage of `src` is read-only, (False, why) when it is not provable, ("ask", why) for an operation the owner must authorize."""
     res = _classify(src, cwd)
-    if res[0] is False:
-        wrapped = bool(WRAPPER_WORD.search(src))  # a shell/eval/interpreter may run quoted text, so that is scanned raw
-        if (wrapped or str(res[1]).startswith(("reject:", "error:"))) and COARSE_DANGER.search(src if wrapped else strip_inert(src)):  # an unprovable stage must not hide a dangerous one
-            return "ask", "dangerous-keyword"
+    if res[0] is False and res[1] != "stage: rm" and COARSE_DANGER.search(src if has_wrapper(src) else strip_inert(src)):  # an unprovable stage must not hide a dangerous one; a wrapper may run quoted text, so that is scanned raw
+        return "ask", "dangerous-keyword"
     return res
 
 
