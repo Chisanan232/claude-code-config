@@ -74,6 +74,7 @@ FALLTHROUGH = [
     "tree --output=/tmp/x", "file -C -m /tmp/x", "cd -", "cd -P x", "git branch newname", "git branch -f x", "awk 'BEGIN{ARGV[1]=\".env\"}1' README.md", "tree -I -o x", "echo a;; echo b",
 ]
 ASK = [
+    "rm -rf /tmp/x; python3 - <<'E'\nimport os;os.system('rm -rf ~')\nE",
     'b""ash -c "pkill y"', 'b=bash; $b -c "pkill y"',
     "rm -rf /tmp/{a,../Users}", "timeout 5 pkill x", "nice -n 5 rm -rf ~/x", "foo 'x'; bar $(pkill y)",
     "git commit -m \"$(. /dev/stdin)\" <<'E'\npkill x\nE", "git commit -m \"$(sh)\" <<'E'\npkill x\nE",

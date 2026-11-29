@@ -839,7 +839,7 @@ SAFE_LOOP_CMD = ("read",)
 def classify_command(src, cwd):
     """-> (True, reason) when every stage of `src` is read-only, (False, why) when it is not provable, ("ask", why) for an operation the owner must authorize."""
     res = _classify(src, cwd)
-    if res[0] is False and res[1] != "stage: rm" and COARSE_DANGER.search(src if has_wrapper(src) or stage_is_wrapper(res[1]) else strip_inert(src)):  # an unprovable stage must not hide a dangerous one; a wrapper may run quoted text, so that is scanned raw
+    if res[0] is False and not (res[1] == "stage: rm" and re.fullmatch(r"\s*rm(\s+[^\s;&|<>$`()\\\n'\"]+)+\s*", src)) and COARSE_DANGER.search(src if has_wrapper(src) or stage_is_wrapper(res[1]) else strip_inert(src)):  # an unprovable stage must not hide a dangerous one; a wrapper may run quoted text, so that is scanned raw
         return "ask", "dangerous-keyword"
     return res
 
