@@ -47,6 +47,7 @@ _SECRET_RE = re.compile("|".join([
     r"^/(private/)?etc/(shadow|sudoers|master\.passwd)", r"^/proc/", r"^/dev/(?!null$)",
 ]), re.I)
 _HOME_CLAUDE = (os.path.join(HOME, ".claude"), os.path.join(HOME, ".claude.json"))
+_CLAUDE_DOCS = re.compile(re.escape(os.path.join(os.path.realpath(HOME), ".claude")) + r"/(projects/[^/]+/memory/|skills/|agents/|commands/|rules/|CLAUDE\.md$|RTK\.md$)")
 
 
 def _secret_hit(word, cwd):
@@ -84,6 +85,8 @@ def _secret_hit(word, cwd):
     for c in cands:
         if _SECRET_RE.search(c):
             return True
+        if _CLAUDE_DOCS.match(c) and c.endswith(".md") and not _SECRET_RE.search(c):
+            continue  # memory notes, skills, agents and rules are documentation, not credentials
         cl = c.lower()  # APFS is case-insensitive by default
         if any(cl == r.lower() or cl.startswith(r.lower() + "/") or (r.endswith(".json") and cl.startswith(r.lower())) for r in _HOME_CLAUDE):
             return True
@@ -565,6 +568,9 @@ def ok_script(args, cwd):
     name = os.path.basename(path)
     if name == "disk-admission.py":
         return rest in (["status"], ["queue", "status"])
+    if name == "owner-merge-gate.py":  # the read-only merge gate: `check` and `verify` only; the settings file is read by the script, never printed
+        return bool(rest) and rest[0] in ("check", "verify") and flags_ok(rest[1:], long_exact=("--ci-unavailable", "--ci-exception"),
+                valued=("--repo", "--pr", "--owners", "--settings", "--version-policy", "--local-first-config", "--base", "--head"))
     if name == "memory-admission.py":
         return len(rest) in (1, 3) and rest[0] == "check" and (len(rest) == 1 or (rest[1] == "--weight" and rest[2] in ("light", "heavy")))
     return False
@@ -616,7 +622,14 @@ def judge(argv, cwd, state):
     prog, args = argv[0], argv[1:]
     if "/" in prog:
         return False
+    skip_values = set()
+    if prog in ("python3", "python") and args and os.path.basename(args[0]) == "owner-merge-gate.py":
+        gate = os.path.realpath(os.path.join(cwd, tilde(args[0])))
+        if CHECKOUT_RE.match(gate) and os.path.isfile(gate):  # a trusted checkout's gate reads these files itself and never prints them
+            skip_values = {args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--settings", "--version-policy", "--local-first-config")}
     for a in args:
+        if a in skip_values:
+            continue
         secret_hit(tilde(a), cwd)
         if a.startswith("-") and not a.startswith("--") and len(a) > 2:
             secret_hit(tilde(a[2:]), cwd)  # an attached short-option value: -f.env
@@ -679,21 +692,56 @@ SHELL_SPECIAL = {"REPLY", "RANDOM", "LINENO", "TMOUT", "LINES", "MAIL", "WATCH",
                  "OPTARG", "OPTIND", "LANG", "TERM", "USER", "ENV", "HOME", "PATH", "IFS", "PWD", "SHELL", "ZDOTDIR", "TMPDIR", "NULLCMD", "PAGER", "EDITOR"}
 PROTECTED_VAR = re.compile(r"^(HOME|PATH|CDPATH|FPATH|MANPATH|MODULE_PATH|IFS|SHELL|ENV|BASH_ENV|PS[0-9]|PROMPT|PROMPT_COMMAND|GLOBIGNORE|FIGNORE|GIT_|GH_|GITHUB_|LD_|DYLD_|PYTHON|PYTEST_|CARGO_|RUST|RIPGREP|RTK_|NODE_|NPM_|PAGER|EDITOR|VISUAL|LESS|TMPDIR|XDG_|LC_|LANG|OLDPWD|PWD|SSH_|AWS_|AZURE_|GOOGLE_|CLOUDSDK|DOCKER_|KUBE|SSL_|CURL_|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|BROWSER|HIST|ZDOT|ZSH|BASH|USER|LOGNAME|TERM)", re.I)
 KILLERS = {"pkill", "killall", "kill"}
-WORKTREE_MUTATING = {"add", "remove", "prune", "move", "lock", "unlock", "repair"}
+WORKTREE_MUTATING = {"remove", "prune"}  # move, lock, unlock and repair only rearrange or protect a worktree: routine
 COARSE_DANGER = re.compile(
-    r"\b(pkill|killall|kill)\b|\brm\b.*\s(-\S*[rRf]\S*|--rec\S*|--force)|worktree\s+(remove|prune|move)|worktree\s+add\b[^\n]*([$`'\x22\\]|\s(-[A-Za-z]*[fB][A-Za-z]*|--(f|fo|for|forc|force|l|lo|loc|lock|o|or|orp|orph|orpha|orphan|r|re|rea|reas|reaso|reason))(\s|=|$))|\b[A-Za-z_][A-Za-z0-9_]*=\S*\s+(rtk\s+)?git\b[^\n]*worktree\s+add\b|\bgit\b.*\bpush\b.*(--force|--delete|--mirror|\s-f\b|\s\+\S)"
-    r"|reset\s+--ha|\bgit\b.*\b(clean|restore)\b|gh\b.*\bpr\b.*\bmerge\b|\bfind\b.*-delete|xargs\s+(\S+\s+)*rm\b")
+    r"\b(pkill|killall|kill)\b"
+    r"|\brm\b[^\n;&|]*\s(-\S*[rRf]\S*|--rec\S*|--force)"
+    r"|worktree\s+(remove|prune)\b"
+    r"|worktree\s+add\b[^\n;&|]*(\$|\x60|\s(-[A-Za-z]*[fB][A-Za-z]*|--(f|fo|for|forc|force|l|lo|loc|lock|o|or|orp|orph|orpha|orphan|r|re|rea|reas|reaso|reason))(\s|=|$))"
+    r"|\b[A-Za-z_][A-Za-z0-9_]*=\S*\s+(rtk\s+)?git\b[^\n;&|]*worktree\s+add\b"
+    r"|\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(--force|--delete|--mirror|\s-f\b|\s\+\S)"
+    r"|reset\s+--ha|\bgit\b[^\n;&|]*\bclean\b|\bgit\b[^\n;&|]*\brestore\b(?![^\n;&|]*--staged)"
+    r"|gh\b[^\n;&|]*\bpr\b[^\n;&|]*\bmerge\b|\bfind\b[^\n;&|]*-delete|xargs\s+(\S+\s+)*rm\b")
+INERT_HEREDOC = re.compile(r"<<-?\s*(['\x22])(\w+)\1[^\n]*\n.*?\n\s*\2\b", re.S)
+INERT_SINGLE = re.compile(r"'[^']*'")
+INERT_DOUBLE = re.compile(r'"(?:[^"\\$`]|\\.)*"')
 
 
-def danger(words):
+def strip_inert(src):
+    """Text a shell never evaluates (quoted-delimiter heredoc bodies, single-quoted strings, double-quoted strings without an expansion) is data: a commit
+    message or comment body that mentions `rm -rf` is not a delete."""
+    return INERT_DOUBLE.sub('""', INERT_SINGLE.sub("''", INERT_HEREDOC.sub("", src)))
+
+
+SCRATCH_ROOTS = ("/private/tmp", "/tmp", "/private/var/folders", "/var/folders")
+
+
+def rm_only_in_scratch(args, cwd):
+    """Disposable cleanup: every operand resolves strictly inside a temp root (never the root itself)."""
+    ops = [a for a in args if not a.startswith("-")]
+    if not ops or any(c in a for a in ops for c in "$`*?["):
+        return False
+    roots = [os.path.realpath(r) for r in SCRATCH_ROOTS]
+    for a in ops:
+        p = os.path.realpath(os.path.join(cwd, os.path.expanduser(a)))
+        if not any(p.startswith(r + "/") for r in roots):
+            return False
+    return True
+
+
+def danger(words, cwd="/"):
     """Operations the owner can authorize but must be asked about, found in any stage whatever the other stages are."""
     prog, args = words[0], words[1:]
     while prog in ("rtk", "proxy", "command", "nohup", "time", "sudo", "env", "xargs") and args:
         prog, args = args[0], args[1:]
+        while args and (ASSIGN.match(prog) or prog.startswith("-")):  # env X=1 CMD, sudo -u USER CMD, env -i CMD
+            if prog in ("-u", "-g", "-C") and args:
+                args = args[1:]
+            prog, args = (args[0], args[1:]) if args else ("", [])
     prog = os.path.basename(prog)
     if prog in KILLERS:
         raise AskNeeded("process-kill")
-    if prog == "rm" and any(a in ("-r", "-R", "-f") or a.startswith("--rec") or a.startswith("--for") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("rRf")) for a in args):
+    if prog == "rm" and not rm_only_in_scratch(args, cwd) and any(a in ("-r", "-R", "-f") or a.startswith("--rec") or a.startswith("--for") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("rRf")) for a in args):
         raise AskNeeded("recursive-or-forced-delete")
     if prog == "find" and "-delete" in args:
         raise AskNeeded("find-delete")
@@ -715,7 +763,7 @@ def danger(words):
             raise AskNeeded("worktree-change")
         if verb == "push" and any(a in ("-f", "-d") or a.startswith(("--force", "--delete", "--mirror", "+", ":")) or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("fd")) for a in rest):
             raise AskNeeded("force-or-delete-push")
-        if verb == "reset" and any(a.startswith("--ha") for a in rest) or verb in ("clean", "restore") or verb == "checkout" and any(a in ("-f", "--force", "--", ".") for a in rest) \
+        if verb == "reset" and any(a.startswith("--ha") for a in rest) or verb == "clean" or (verb == "restore" and not ("--staged" in rest and "--worktree" not in rest and "-W" not in rest)) or verb == "checkout" and any(a in ("-f", "--force", "--", ".") for a in rest) \
                 or verb == "update-ref" and "-d" in rest or verb == "gc" and any(a.startswith("--prune") for a in rest):
             raise AskNeeded("discard-work")
         if verb == "branch" and any(a in ("--delete",) or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("dD")) for a in rest) or verb == "tag" and any(a in ("-d", "--delete") for a in rest):
@@ -731,7 +779,7 @@ SAFE_LOOP_CMD = ("read",)
 def classify_command(src, cwd):
     """-> (True, reason) when every stage of `src` is read-only, (False, why) when it is not provable, ("ask", why) for an operation the owner must authorize."""
     res = _classify(src, cwd)
-    if res[0] is not True and res[0] != "ask" and COARSE_DANGER.search(src):  # a reject before a dangerous stage must not hide it
+    if res[0] is False and str(res[1]).startswith(("reject:", "error:")) and COARSE_DANGER.search(strip_inert(src)):  # a reject before a dangerous stage must not hide it
         return "ask", "dangerous-keyword"
     return res
 
@@ -805,6 +853,15 @@ def _classify(src, cwd):
                         vars_[m.group(1)] = tilde(m.group(2))
                 continue
             if ASSIGN.match(first):
+                rest_words = [w for w in seg_words if not ASSIGN.match(w)] if not all(ASSIGN.match(w) for w in seg_words) else []
+                prefix = []
+                while seg_words and ASSIGN.match(seg_words[0]):
+                    prefix.append(ASSIGN.match(seg_words[0]).group(1))
+                    seg_words = seg_words[1:]
+                if seg_words and seg_words[0] in ("git", "rtk") and any(PROTECTED_VAR.match(n) for n in prefix):
+                    raise AskNeeded("git with an overridden GIT_*/PATH/HOME environment")
+                if seg_words:
+                    danger(seg_words, cwds[-1])  # `FOO=1 pkill x` is still a kill
                 failed = failed or (False, "env prefix")
                 continue
             if first == "cd":
@@ -823,7 +880,7 @@ def _classify(src, cwd):
                 pending = (list(cwds), news)
                 stages += 1
                 continue
-            danger(seg_words)
+            danger(seg_words, cwds[-1])
             if failed is None and not all(judge(seg_words, c, vars_) for c in cwds):
                 failed = (False, "stage: " + first)
                 continue
