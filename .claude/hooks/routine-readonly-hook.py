@@ -681,7 +681,7 @@ PROTECTED_VAR = re.compile(r"^(HOME|PATH|CDPATH|FPATH|MANPATH|MODULE_PATH|IFS|SH
 KILLERS = {"pkill", "killall", "kill"}
 WORKTREE_MUTATING = {"add", "remove", "prune", "move", "lock", "unlock", "repair"}
 COARSE_DANGER = re.compile(
-    r"\b(pkill|killall|kill)\b|\brm\b.*\s(-\S*[rRf]\S*|--rec\S*|--force)|worktree\s+(remove|prune|move)|worktree\s+add\b.*(\s-f\b|--force|\s-B\b)|\bgit\b.*\bpush\b.*(--force|--delete|--mirror|\s-f\b|\s\+\S)"
+    r"\b(pkill|killall|kill)\b|\brm\b.*\s(-\S*[rRf]\S*|--rec\S*|--force)|worktree\s+(remove|prune|move)|worktree\s+add\b.*\s-(?!b\s)[A-Za-z-]|\bgit\b.*\bpush\b.*(--force|--delete|--mirror|\s-f\b|\s\+\S)"
     r"|reset\s+--ha|\bgit\b.*\b(clean|restore)\b|gh\b.*\bpr\b.*\bmerge\b|\bfind\b.*-delete|xargs\s+(\S+\s+)*rm\b")
 
 
@@ -705,9 +705,12 @@ def danger(words):
             i += 2 if args[i] in ("-C", "-c") else 1
         verb, rest = (args[i], args[i + 1:]) if i < len(args) else ("", [])
         if verb == "worktree" and rest[:1] and rest[0] == "add":
-            wargs = rest[1:]  # an ordinary `add [-b NEW] PATH [BASE]` is routine and not asked about here; force, reset and unlocked-overwrite variants are
-            if any(a in ("-f", "--force", "-B", "--lock", "--orphan") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("fB")) for a in wargs):
-                raise AskNeeded("worktree-force-or-overwrite")
+            wargs = rest[1:]  # an ordinary `add [-b NEW] PATH [BASE]` is routine and not asked about here; any other option, and any global option before the verb, asks
+            globals_ = [x for x in args[:i] if x != "-C"]
+            safe = {"-b", "--detach", "--checkout", "--no-checkout", "-q", "--quiet", "--track", "--no-track", "--guess-remote", "--no-guess-remote"}
+            if any(g.startswith("-") and g not in ("--no-pager", "--no-optional-locks", "--no-replace-objects") for g in globals_) \
+                    or any(a.startswith("-") and a not in safe for a in wargs):
+                raise AskNeeded("worktree-option-needs-approval")
         elif verb == "worktree" and rest[:1] and rest[0] in WORKTREE_MUTATING:
             raise AskNeeded("worktree-change")
         if verb == "push" and any(a in ("-f", "-d") or a.startswith(("--force", "--delete", "--mirror", "+", ":")) or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("fd")) for a in rest):
