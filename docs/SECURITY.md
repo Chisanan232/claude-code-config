@@ -66,11 +66,27 @@ binary, since it's observed behavior rather than a published contract.
 boundary, not just a convenience list. Full rationale, root-cause evidence,
 and the 60→47 `ask`-rule history: [ADR-0012](adr/0012-autonomous-permission-governance.md).
 
-**Baseline**: `defaultMode: "auto"` — Auto Mode's classifier, not
-`bypassPermissions`. `ask` rules force a prompt even in Auto Mode; they
-would be silently ineffective under `bypassPermissions` (`allow` rules lose
-effect there too), so the two settings are not interchangeable — never
-switch this repo's default to `bypassPermissions` to "fix" prompting.
+**Shared baseline**: `defaultMode: "auto"` — Auto Mode's classifier. `ask` rules
+force a prompt in every permission mode, `bypassPermissions` included
+(measured on Claude Code 2.1.328 with `scripts/permission-host-matrix.py
+--permission-mode bypassPermissions`: `git push --force`, `pkill` and `gh pr merge`
+still stop on their ask rules; an operation with no ask rule, such as `rm -rf` or a
+credential read, runs unprompted). The earlier wording that asks are ineffective
+under `bypassPermissions` was wrong for this version. Do not switch the shared
+baseline to `bypassPermissions`; a personal machine records its own decision, below.
+
+**Personal-machine autonomy (owner decision 2026-11-29, final).** The owner of this
+machine runs `bypassPermissions` for personal development sessions.
+`scripts/personal-autonomy-rollout.py plan|apply|verify|rollback` sets
+`permissions.defaultMode`, installs the SPE-119 hook (it answers ask, never deny,
+for credential reads, process kills, recursive or forced deletes, force pushes, hard
+resets, ref deletes, `gh pr merge` and force or overwrite worktree variants; measured
+to stop the command in bypassPermissions) and writes
+`~/.config/coding-agent-environment/local/personal-autonomy.json`. With that owner
+file present, `sync-check.sh` and `permission-rollout.py` treat the recorded mode as
+intended instead of drift. No ask rule is removed, so the table below still holds.
+The shared lint (`workstation-policy.py`) keeps rejecting `bypassPermissions` in
+candidate settings files: it guards shared profiles, not this machine's own decision.
 
 **Mandatory `ask`-gated operations** (never move to `allow` without a
 fresh, documented decision — not merely to reduce prompts):
