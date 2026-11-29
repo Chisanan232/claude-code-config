@@ -702,47 +702,51 @@ COARSE_DANGER = re.compile(
     r"|\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(--force|--delete|--mirror|\s-f\b|\s\+\S)"
     r"|reset\s+--ha|\bgit\b[^\n;&|]*\bclean\b|\bgit\b[^\n;&|]*\brestore\b(?![^\n;&|]*--staged)"
     r"|gh\b[^\n;&|]*\bpr\b[^\n;&|]*\bmerge\b|\bfind\b[^\n;&|]*-delete|xargs\s+(\S+\s+)*rm\b")
-HEREDOC_OPEN = re.compile(r"<<-?\s*(['\x22])(\w+)\1")
-WRAPPER_WORD = re.compile(r"(^|[;&|(`\s])(bash|sh|zsh|dash|ksh|eval|ssh|su|osascript|source|exec|(python[0-9.]*|node|perl|ruby|php)\s+-[ce])(\s|$)")
+INTERPRETERS = (r"bash|sh|zsh|dash|ksh|csh|tcsh|fish|eval|ssh|su|osascript|source|exec|xargs|env|sudo|awk|gawk|nawk|sed|find|make|sqlite3|tclsh|lua|php|perl|ruby|"
+                r"python[0-9.]*|node|nodejs|deno|bun|swift|julia|Rscript|pwsh|powershell")
+WRAPPER_WORD = re.compile(r"(^|[;&|(`\s\"'\\])(\S*/)?(%s)(?=[\s;&|)\"'`]|$)" % INTERPRETERS)  # basename match: /bin/bash, \bash, "bash" all count
+HEREDOC_DATA = re.compile(r"<<-?\s*'(\w+)'")
+DEVNULL_HEREDOC = re.compile(r"^\s*cat\s+<<-?\s*'\w+'\s*>\s*/dev/null\s*$")  # a here-document discarded to /dev/null is only text
+SAFE_HEREDOC_LINE = re.compile(r"^\s*(rtk\s+)?(git|gh)\s")
+
+
+def strip_heredocs(src):
+    """Drop the body of a quoted-delimiter heredoc only when its line is a plain `git`/`gh` command (a commit or PR body is data). Any other consumer, a pipe,
+    a chained command or an interpreter on the opener line keeps the body live, because the shell or interpreter will run it."""
+    lines, out, i = src.split("\n"), [], 0
+    while i < len(lines):
+        ln = lines[i]
+        out.append(ln); i += 1
+        m = HEREDOC_DATA.search(ln)
+        if m and (DEVNULL_HEREDOC.match(ln) or SAFE_HEREDOC_LINE.match(ln)) and not re.search(r"[|;&`>]|\b(%s)\b" % INTERPRETERS, HEREDOC_DATA.sub("", DEVNULL_HEREDOC.sub("", ln)).replace("$(cat", "")):
+            end = next((k for k in range(i, len(lines)) if re.match(r"^[ \t]*" + re.escape(m.group(1)) + r"[ \t]*$", lines[k])), None)
+            if end is not None:
+                i = end  # keep the terminator line itself
+    return "\n".join(out)
 
 
 def strip_inert(src):
-    """Text a shell never evaluates is data: quoted-delimiter heredoc bodies, single-quoted strings, double-quoted strings without an expansion. A
-    commit message that mentions `rm -rf` is not a delete. One left-to-right scan tracks the quote state (an unterminated quote or any doubt keeps
-    the text, so the coarse keyword check still sees it)."""
-    out, i, n, pending = [], 0, len(src), []
+    """Text a shell never evaluates is data: safe-heredoc bodies, single-quoted strings, double-quoted strings without an expansion. A commit message that
+    mentions `rm -rf` is not a delete. Any double-quoted expansion (`$` or a backtick) leaves quote state in doubt, so no quoted text is stripped."""
+    src = strip_heredocs(src)
+    out, i, n = [], 0, len(src)
     while i < n:
         c = src[i]
         if c == "\\" and i + 1 < n:
             out.append(src[i:i + 2]); i += 2; continue
-        if c == "\n" and pending:
-            i += 1
-            for delim in pending:  # drop body lines up to and including the terminator line
-                m = re.compile(r"^[ \t]*" + re.escape(delim) + r"\b[^\n]*$", re.M).search(src, i)
-                if not m:
-                    out.append(src[i:]); i = n; break  # no terminator: keep it all visible
-                i = m.end() + 1
-            pending = []
-            out.append("\n"); continue
-        if c == "<" and src.startswith("<<", i):
-            m = HEREDOC_OPEN.match(src, i)
-            if m:
-                pending.append(m.group(2)); out.append(m.group(0)); i = m.end(); continue
         if c == "'" and not (out and out[-1].endswith("$")):
             j = src.find("'", i + 1)
             if j < 0:
-                out.append(src[i:]); break
+                return src
             out.append("''"); i = j + 1; continue
         if c == '"':
-            j, hit = i + 1, False
+            j = i + 1
             while j < n and src[j] != '"':
-                if src[j] == "\\":
-                    j += 1
-                elif src[j] in "$`":
-                    hit = True
-                j += 1
-            if j >= n or hit:
-                out.append(c); i += 1; continue  # unterminated or expanding: scan its contents as live text
+                if src[j] in "$`":
+                    return src
+                j += 2 if src[j] == "\\" else 1
+            if j >= n:
+                return src
             out.append('""'); i = j + 1; continue
         out.append(c); i += 1
     return "".join(out)
