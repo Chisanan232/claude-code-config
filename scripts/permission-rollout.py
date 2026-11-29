@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -345,15 +346,26 @@ def merge(live, base, owners, dev_dirs=()):
 CATCH_ALL_ALLOWS = {"Bash", "Bash(*)", "Bash(:*)", "*", "Edit", "Write", "Read(*)", "mcp__*"}
 
 
-def personal_autonomy_mode():
-    """The defaultMode the owner recorded for this machine in the personal-autonomy owner file, else None."""
-    path = os.environ.get("CODING_AGENT_PERSONAL_AUTONOMY_FILE") or os.path.expanduser("~/.config/coding-agent-environment/local/personal-autonomy.json")
+def personal_autonomy_mode(live=None):
+    """The defaultMode the owner recorded in the personal-autonomy owner file, else None. The file must be a regular user-owned file that is not group or
+    world writable and not a symlink, and the SPE-119 hook must be wired in `live` when given: a bare file or a bare mode is not a decision. The environment
+    variable can only switch this off (tests); it never redirects the lookup."""
+    if os.environ.get("CODING_AGENT_PERSONAL_AUTONOMY_FILE"):
+        return None
+    path = os.path.expanduser("~/.config/coding-agent-environment/local/personal-autonomy.json")
     try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            return None
         with open(path) as fh:
             mode = json.load(fh).get("defaultMode")
     except (OSError, ValueError, AttributeError):
         return None
-    return mode if mode == "bypassPermissions" else None
+    if mode != "bypassPermissions":
+        return None
+    if live is not None and "routine-readonly-hook.py" not in json.dumps((live.get("hooks") or {}).get("PreToolUse", [])):
+        return None
+    return mode
 
 
 def problems(live, base=None):
@@ -368,7 +380,7 @@ def problems(live, base=None):
         out.append(f"catch-all allow rule(s) would outrank the classifier: {catch}")
     if p.get("deny"):
         out.append(f"permissions.deny is not empty: {len(p['deny'])} entries")
-    owner_mode = personal_autonomy_mode()  # an owner-recorded personal decision (personal-autonomy-rollout.py) makes that mode intended, not drift
+    owner_mode = personal_autonomy_mode(live)  # an owner-recorded personal decision (personal-autonomy-rollout.py) makes that mode intended, not drift
     if p.get("defaultMode") != (owner_mode or "auto"):
         out.append(f"defaultMode is {p.get('defaultMode')!r}, expected {(owner_mode or 'auto')!r}")
     if owner_mode != "bypassPermissions" and ("bypassPermissions" in json.dumps(live.get("permissions", {})) or live.get("permissions", {}).get("defaultMode") == "bypassPermissions"):
