@@ -716,6 +716,12 @@ def has_wrapper(src):
     return bool(WRAPPER_WORD.search(strip_inert(bare)))
 
 
+def stage_is_wrapper(reason):
+    """The tokenizer resolved the stage's program (through quote concatenation or a variable): a shell or interpreter there runs its quoted argument."""
+    m = re.match(r"stage: (\S+)$", str(reason))
+    return bool(m and re.fullmatch(INTERPRETERS, os.path.basename(m.group(1))))
+
+
 def strip_heredocs(src):
     """Drop the body of a quoted-delimiter heredoc only when its line is a plain `git`/`gh` command (a commit or PR body is data). Any other consumer, a pipe,
     a chained command or an interpreter on the opener line keeps the body live, because the shell or interpreter will run it."""
@@ -833,7 +839,7 @@ SAFE_LOOP_CMD = ("read",)
 def classify_command(src, cwd):
     """-> (True, reason) when every stage of `src` is read-only, (False, why) when it is not provable, ("ask", why) for an operation the owner must authorize."""
     res = _classify(src, cwd)
-    if res[0] is False and res[1] != "stage: rm" and COARSE_DANGER.search(src if has_wrapper(src) else strip_inert(src)):  # an unprovable stage must not hide a dangerous one; a wrapper may run quoted text, so that is scanned raw
+    if res[0] is False and res[1] != "stage: rm" and COARSE_DANGER.search(src if has_wrapper(src) or stage_is_wrapper(res[1]) else strip_inert(src)):  # an unprovable stage must not hide a dangerous one; a wrapper may run quoted text, so that is scanned raw
         return "ask", "dangerous-keyword"
     return res
 
