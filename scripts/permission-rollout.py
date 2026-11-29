@@ -345,6 +345,17 @@ def merge(live, base, owners, dev_dirs=()):
 CATCH_ALL_ALLOWS = {"Bash", "Bash(*)", "Bash(:*)", "*", "Edit", "Write", "Read(*)", "mcp__*"}
 
 
+def personal_autonomy_mode():
+    """The defaultMode the owner recorded for this machine in the personal-autonomy owner file, else None."""
+    path = os.environ.get("CODING_AGENT_PERSONAL_AUTONOMY_FILE") or os.path.expanduser("~/.config/coding-agent-environment/local/personal-autonomy.json")
+    try:
+        with open(path) as fh:
+            mode = json.load(fh).get("defaultMode")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return mode if mode == "bypassPermissions" else None
+
+
 def problems(live, base=None):
     out = []
     p = live.get("permissions", {})
@@ -357,9 +368,10 @@ def problems(live, base=None):
         out.append(f"catch-all allow rule(s) would outrank the classifier: {catch}")
     if p.get("deny"):
         out.append(f"permissions.deny is not empty: {len(p['deny'])} entries")
-    if p.get("defaultMode") != "auto":
-        out.append(f"defaultMode is {p.get('defaultMode')!r}, expected 'auto'")
-    if "bypassPermissions" in json.dumps(live.get("permissions", {})) or live.get("permissions", {}).get("defaultMode") == "bypassPermissions":
+    owner_mode = personal_autonomy_mode()  # an owner-recorded personal decision (personal-autonomy-rollout.py) makes that mode intended, not drift
+    if p.get("defaultMode") != (owner_mode or "auto"):
+        out.append(f"defaultMode is {p.get('defaultMode')!r}, expected {(owner_mode or 'auto')!r}")
+    if owner_mode != "bypassPermissions" and ("bypassPermissions" in json.dumps(live.get("permissions", {})) or live.get("permissions", {}).get("defaultMode") == "bypassPermissions"):
         out.append("bypassPermissions is configured")
     for cmd in FORMER_DENY_COMMANDS:
         for pre in ("", "rtk "):

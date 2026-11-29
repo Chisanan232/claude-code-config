@@ -109,7 +109,14 @@ for k, v in desired.items():
         live_perm = live.get("permissions", {})
         for rule_key in ("allow", "ask", "deny"):
             problems += subset_report(f"permissions.{rule_key}", v.get(rule_key, []), live_perm.get(rule_key, []))
-        if v.get("defaultMode") != live_perm.get("defaultMode"):
+        owner_mode = None
+        try:  # the personal-autonomy owner file records an intended per-machine defaultMode (personal-autonomy-rollout.py)
+            import os
+            owner_path = os.environ.get("CODING_AGENT_PERSONAL_AUTONOMY_FILE") or os.path.expanduser("~/.config/coding-agent-environment/local/personal-autonomy.json")
+            owner_mode = json.load(open(owner_path)).get("defaultMode")
+        except (OSError, ValueError, AttributeError):
+            pass
+        if v.get("defaultMode") != live_perm.get("defaultMode") and not (owner_mode == "bypassPermissions" and live_perm.get("defaultMode") == owner_mode):
             problems.append(f"  permissions.defaultMode: desired {v.get('defaultMode')!r}, live {live_perm.get('defaultMode')!r}")
     elif k == "autoMode":
         live_auto = live.get("autoMode", {})
