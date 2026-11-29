@@ -702,34 +702,76 @@ COARSE_DANGER = re.compile(
     r"|\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(--force|--delete|--mirror|\s-f\b|\s\+\S)"
     r"|reset\s+--ha|\bgit\b[^\n;&|]*\bclean\b|\bgit\b[^\n;&|]*\brestore\b(?![^\n;&|]*--staged)"
     r"|gh\b[^\n;&|]*\bpr\b[^\n;&|]*\bmerge\b|\bfind\b[^\n;&|]*-delete|xargs\s+(\S+\s+)*rm\b")
-INERT_HEREDOC = re.compile(r"<<-?\s*(['\x22])(\w+)\1[^\n]*\n.*?\n\s*\2\b", re.S)
-INERT_SINGLE = re.compile(r"'[^']*'")
-INERT_DOUBLE = re.compile(r'"(?:[^"\\$`]|\\.)*"')
+HEREDOC_OPEN = re.compile(r"<<-?\s*(['\x22])(\w+)\1")
+WRAPPER_WORD = re.compile(r"(^|[;&|(`\s])(bash|sh|zsh|dash|ksh|eval|ssh|su|osascript|source|exec|(python[0-9.]*|node|perl|ruby|php)\s+-[ce])(\s|$)")
 
 
 def strip_inert(src):
-    """Text a shell never evaluates (quoted-delimiter heredoc bodies, single-quoted strings, double-quoted strings without an expansion) is data: a commit
-    message or comment body that mentions `rm -rf` is not a delete."""
-    return INERT_DOUBLE.sub('""', INERT_SINGLE.sub("''", INERT_HEREDOC.sub("", src)))
+    """Text a shell never evaluates is data: quoted-delimiter heredoc bodies, single-quoted strings, double-quoted strings without an expansion. A
+    commit message that mentions `rm -rf` is not a delete. One left-to-right scan tracks the quote state (an unterminated quote or any doubt keeps
+    the text, so the coarse keyword check still sees it)."""
+    out, i, n, pending = [], 0, len(src), []
+    while i < n:
+        c = src[i]
+        if c == "\\" and i + 1 < n:
+            out.append(src[i:i + 2]); i += 2; continue
+        if c == "\n" and pending:
+            i += 1
+            for delim in pending:  # drop body lines up to and including the terminator line
+                m = re.compile(r"^[ \t]*" + re.escape(delim) + r"\b[^\n]*$", re.M).search(src, i)
+                if not m:
+                    out.append(src[i:]); i = n; break  # no terminator: keep it all visible
+                i = m.end() + 1
+            pending = []
+            out.append("\n"); continue
+        if c == "<" and src.startswith("<<", i):
+            m = HEREDOC_OPEN.match(src, i)
+            if m:
+                pending.append(m.group(2)); out.append(m.group(0)); i = m.end(); continue
+        if c == "'" and not (out and out[-1].endswith("$")):
+            j = src.find("'", i + 1)
+            if j < 0:
+                out.append(src[i:]); break
+            out.append("''"); i = j + 1; continue
+        if c == '"':
+            j, hit = i + 1, False
+            while j < n and src[j] != '"':
+                if src[j] == "\\":
+                    j += 1
+                elif src[j] in "$`":
+                    hit = True
+                j += 1
+            if j >= n or hit:
+                out.append(c); i += 1; continue  # unterminated or expanding: scan its contents as live text
+            out.append('""'); i = j + 1; continue
+        out.append(c); i += 1
+    return "".join(out)
 
 
 SCRATCH_ROOTS = ("/private/tmp", "/tmp", "/private/var/folders", "/var/folders")
 
 
 def rm_only_in_scratch(args, cwd):
-    """Disposable cleanup: every operand resolves strictly inside a temp root (never the root itself)."""
+    """Disposable cleanup: every operand resolves strictly inside a temp root (never the root itself), with no `..` or trailing slash, and no
+    component that is a symlink (a link planted earlier would redirect the delete)."""
     ops = [a for a in args if not a.startswith("-")]
-    if not ops or any(c in a for a in ops for c in "$`*?["):
+    if not ops or any(c in a for a in ops for c in "$`*?[") or any(a.endswith("/") or ".." in a.split("/") for a in ops):
         return False
     roots = [os.path.realpath(r) for r in SCRATCH_ROOTS]
     for a in ops:
-        p = os.path.realpath(os.path.join(cwd, os.path.expanduser(a)))
-        if not any(p.startswith(r + "/") for r in roots):
+        full = os.path.normpath(os.path.join(cwd, os.path.expanduser(a)))
+        root = next((r for r in SCRATCH_ROOTS if full.startswith(r + "/")), None)
+        if root is None or not os.path.realpath(full).startswith(os.path.realpath(root) + "/"):
             return False
+        walk = root
+        for part in full[len(root) + 1:].split("/"):
+            walk = os.path.join(walk, part)
+            if os.path.islink(walk):  # the operand must not pass through a link, in this scratch tree or planted later
+                return False
     return True
 
 
-def danger(words, cwd="/"):
+def danger(words, cwd="/", scratch_ok=False):
     """Operations the owner can authorize but must be asked about, found in any stage whatever the other stages are."""
     prog, args = words[0], words[1:]
     while prog in ("rtk", "proxy", "command", "nohup", "time", "sudo", "env", "xargs") and args:
@@ -741,7 +783,7 @@ def danger(words, cwd="/"):
     prog = os.path.basename(prog)
     if prog in KILLERS:
         raise AskNeeded("process-kill")
-    if prog == "rm" and not rm_only_in_scratch(args, cwd) and any(a in ("-r", "-R", "-f") or a.startswith("--rec") or a.startswith("--for") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("rRf")) for a in args):
+    if prog == "rm" and not (scratch_ok and rm_only_in_scratch(args, cwd)) and any(a in ("-r", "-R", "-f") or a.startswith("--rec") or a.startswith("--for") or (a.startswith("-") and not a.startswith("--") and set(a[1:]) & set("rRf")) for a in args):
         raise AskNeeded("recursive-or-forced-delete")
     if prog == "find" and "-delete" in args:
         raise AskNeeded("find-delete")
@@ -779,8 +821,10 @@ SAFE_LOOP_CMD = ("read",)
 def classify_command(src, cwd):
     """-> (True, reason) when every stage of `src` is read-only, (False, why) when it is not provable, ("ask", why) for an operation the owner must authorize."""
     res = _classify(src, cwd)
-    if res[0] is False and str(res[1]).startswith(("reject:", "error:")) and COARSE_DANGER.search(strip_inert(src)):  # a reject before a dangerous stage must not hide it
-        return "ask", "dangerous-keyword"
+    if res[0] is False:
+        wrapped = bool(WRAPPER_WORD.search(src))  # a shell/eval/interpreter may run quoted text, so that is scanned raw
+        if (wrapped or str(res[1]).startswith(("reject:", "error:"))) and COARSE_DANGER.search(src if wrapped else strip_inert(src)):  # an unprovable stage must not hide a dangerous one
+            return "ask", "dangerous-keyword"
     return res
 
 
@@ -796,6 +840,7 @@ def _classify(src, cwd):
             else:
                 seg.append(t)
         closed = ifs = fis = stages = 0
+        solo = sum(1 for _, sg in segs if sg) == 1  # the scratch rm exemption holds only for a lone command: an earlier stage could plant a symlink or change directory
         in_body = any(t[0] == "word" and t[1] in ([("lit", "do")], [("lit", "then")], [("lit", "for")], [("lit", "while")], [("lit", "until")], [("lit", "if")])
                       for _, sg in segs for t in sg[:1])
         for op_before, seg in segs:
@@ -861,7 +906,7 @@ def _classify(src, cwd):
                 if seg_words and seg_words[0] in ("git", "rtk") and any(PROTECTED_VAR.match(n) for n in prefix):
                     raise AskNeeded("git with an overridden GIT_*/PATH/HOME environment")
                 if seg_words:
-                    danger(seg_words, cwds[-1])  # `FOO=1 pkill x` is still a kill
+                    danger(seg_words, cwds[-1], solo)  # `FOO=1 pkill x` is still a kill
                 failed = failed or (False, "env prefix")
                 continue
             if first == "cd":
@@ -880,7 +925,7 @@ def _classify(src, cwd):
                 pending = (list(cwds), news)
                 stages += 1
                 continue
-            danger(seg_words, cwds[-1])
+            danger(seg_words, cwds[-1], solo)
             if failed is None and not all(judge(seg_words, c, vars_) for c in cwds):
                 failed = (False, "stage: " + first)
                 continue

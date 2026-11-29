@@ -40,6 +40,9 @@ ALLOW = [
     "find . -name '*.py' -type f | wc -l", "jq .a /tmp/x.json", "diff -u README.md /tmp/x", "python3 %s/scripts/memory-admission.py check --weight heavy" % MV,
 ]
 NO_ASK = [
+    'bash -c "rm -rf ~/x"', "sh -c 'git clean -fdx'", 'eval "rm -rf ~/x"', 'FOO=1 bash -c "rm -rf ~/x"', 'ssh h "rm -rf /"', "python3 -c \"import os;os.system('rm -rf ~')\"",
+    'bash <<"EOF"\nrm -rf ~/x\nEOF', "cat <<'E' | bash\nrm -rf ~/x\nE\n", "echo \"a'b\" ; pkill x ; echo 'c\"", "ln -s ~ /tmp/zz; rm -rf /tmp/zz/sub", "cd /tmp && rm -rf foo",
+    "rm -rf /tmp/a/", "rm -rf /tmp/a/../b",
     "git restore --staged docs/x.md", "git worktree move . ../new-name", "git worktree add ../x -b feat/y origin/main 2>&1 | tail -2; cd ../x && python3 -c \"print(1)\"",
     "git worktree add -b n ../x -q", 'gh pr comment 5 --repo o/r --body "verdict PASS; then gh pr merge 5 and rm -rf build are separate steps"', "cat <<'EOF' >/dev/null\nrm -rf x; git push --force; gh pr merge 1\nEOF",
     "rm -rf /private/tmp/claude-501/scratch-x", "rm -f /tmp/claude-501/a.log",
