@@ -115,7 +115,7 @@ for k, v in desired.items():
             owner_path = os.path.expanduser("~/.config/coding-agent-environment/local/personal-autonomy.json")
             st = os.lstat(owner_path)
             if not os.environ.get("CODING_AGENT_PERSONAL_AUTONOMY_FILE") and stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022 \
-                    and "routine-readonly-hook.py" in json.dumps((live.get("hooks") or {}).get("PreToolUse", [])):
+                    and json.dumps((live.get("hooks") or {}).get("PreToolUse", [])).count("routine-readonly-hook.py") >= 3:
                 owner_mode = json.load(open(owner_path)).get("defaultMode")
         except (OSError, ValueError, AttributeError):
             pass

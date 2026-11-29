@@ -363,7 +363,7 @@ def personal_autonomy_mode(live=None):
         return None
     if mode != "bypassPermissions":
         return None
-    if live is not None and "routine-readonly-hook.py" not in json.dumps((live.get("hooks") or {}).get("PreToolUse", [])):
+    if live is not None and json.dumps((live.get("hooks") or {}).get("PreToolUse", [])).count("routine-readonly-hook.py") < 3:
         return None
     return mode
 

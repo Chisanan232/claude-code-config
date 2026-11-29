@@ -50,6 +50,12 @@ def desired(live, command):
     return new
 
 
+def active_receipt(backups):
+    """The newest receipt that has not been rolled back (rollback renames its receipt), else None."""
+    found = sorted(Path(backups).glob("receipt.personal-autonomy.*.json"), key=lambda r: r.stat().st_mtime)
+    return (found[-1], json.loads(found[-1].read_text())) if found else (None, None)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("mode", choices=("plan", "apply", "verify", "rollback"))
@@ -91,7 +97,7 @@ def apply(args):
         return 2
     hook_bytes = src.read_bytes()
     hook_sha, live_sha = hr.sha_bytes(hook_bytes), hr.sha_bytes(raw_bytes)
-    if (live.get("permissions") or {}).get("defaultMode") == MODE and st == "installed" and dest.exists() and rollout.sha(dest) == hook_sha and owner.exists():
+    if (live.get("permissions") or {}).get("defaultMode") == MODE and st == "installed" and dest.exists() and rollout.sha(dest) == hook_sha and owner.exists() and json.loads(owner.read_text()) == DECISION:
         print("already deployed; nothing changed")
         return 0
     if not args.unmerged_ok:
@@ -116,24 +122,33 @@ def apply(args):
         stamp = time.time_ns()
         backup = backups / ("settings.personal-autonomy.%d.json" % stamp)
         rollout.write_new(backup, raw_bytes, 0o600)
+        prior_path, prior = active_receipt(backups)
+        carry = prior if prior and (live.get("permissions") or {}).get("defaultMode") == MODE else None  # a re-apply keeps the ORIGINAL before-state
         hook_backup = None
         if dest.exists():
             hook_backup = backups / ("%s.%d" % (inst.HOOK_NAME, stamp))
             rollout.write_new(hook_backup, dest.read_bytes(), 0o600)
+        owner_backup = None
+        if owner.exists():
+            owner_backup = backups / ("owner.%d" % stamp)
+            rollout.write_new(owner_backup, owner.read_bytes(), 0o600)
+        receipt_body = {"settings_backup": str(backup), "hook_backup": str(hook_backup) if hook_backup else None, "hook_created": hook_backup is None, "hook_sha": hook_sha,
+                        "live_sha_before": live_sha, "defaultMode_before": (live.get("permissions") or {}).get("defaultMode"), "had_groups_before": st == "installed",
+                        "owner_file_created": not owner.exists(), "owner_backup": str(owner_backup) if owner_backup else None,
+                        "result_sha": hr.sha_bytes(new_text.encode())}
+        if carry:
+            for k in ("defaultMode_before", "had_groups_before", "owner_file_created", "owner_backup", "hook_created", "hook_backup", "settings_backup"):
+                receipt_body[k] = carry.get(k)
+        receipt = backups / ("receipt.personal-autonomy.%d.json" % stamp)
+        rollout.write_new(receipt, json.dumps(receipt_body, indent=2).encode(), 0o600)  # before any live change: a later failure is still rollback-able
         hr.install_bytes(dest, hook_bytes, 0o755)  # the hook file first: a group must never point at a missing file
         try:
             hr.replace_if_unchanged(live_p, new_text.encode(), raw_bytes)
         except hr.SettingsChanged:
             print("REFUSING: the live file changed immediately before the replace; hook file installed, settings untouched; re-run plan")
             return 5
-        owner_created = not owner.exists()
         owner.parent.mkdir(parents=True, exist_ok=True)
         hr.install_bytes(owner, (json.dumps(DECISION, indent=2) + "\n").encode(), 0o600)
-        receipt = backups / ("receipt.personal-autonomy.%d.json" % stamp)
-        rollout.write_new(receipt, json.dumps({"settings_backup": str(backup), "hook_backup": str(hook_backup) if hook_backup else None, "hook_created": hook_backup is None,
-                                               "hook_sha": hook_sha, "live_sha_before": live_sha, "defaultMode_before": (live.get("permissions") or {}).get("defaultMode"),
-                                               "had_groups_before": st == "installed", "owner_file_created": owner_created,
-                                               "result_sha": hr.sha_bytes(live_p.read_bytes())}, indent=2).encode(), 0o600)
         print("APPLIED personal-autonomy; receipt %s; result_sha %s" % (receipt, hr.sha_bytes(live_p.read_bytes())))
         return 0
     finally:
@@ -158,11 +173,10 @@ def verify(args):
 
 def rollback(args):
     backups = Path(args.backup_dir)
-    receipts = sorted(backups.glob("receipt.personal-autonomy.*.json"), key=lambda r: r.stat().st_mtime)
-    if not receipts:
+    receipt_path, receipt = active_receipt(backups)
+    if receipt is None:
         print("REFUSING: no receipt in %s" % backups)
         return 2
-    receipt = json.loads(receipts[-1].read_text())
     live_p, dest, owner = Path(args.live), Path(args.hook_dest), Path(args.owner_file)
     raw_bytes, raw, live = hr.load_settings(live_p)
     command = inst.command_for(dest)
@@ -172,23 +186,29 @@ def rollback(args):
     new = json.loads(json.dumps(live))
     if not receipt.get("had_groups_before") and inst.state(live, command) == "installed":
         new = inst.without_groups(new, command)
-    before = receipt.get("defaultMode_before")
     perms = new.setdefault("permissions", {})
-    if before is None:
-        perms.pop("defaultMode", None)
+    if perms.get("defaultMode") == MODE:  # a mode the owner changed since apply is left alone
+        before = receipt.get("defaultMode_before")
+        if before is None:
+            perms.pop("defaultMode", None)
+        else:
+            perms["defaultMode"] = before
     else:
-        perms["defaultMode"] = before
+        print("defaultMode is %r now (not the one apply set); left as it is" % perms.get("defaultMode"))
     if new != live:
         hr.replace_if_unchanged(live_p, hr.serialise(new, raw).encode(), raw_bytes)
-        print("restored defaultMode to %r and removed the hook groups; every other setting kept as it is now" % before)
+        print("restored defaultMode and removed the hook groups; every other setting kept as it is now")
     if receipt.get("hook_backup"):
         hr.install_bytes(dest, Path(receipt["hook_backup"]).read_bytes(), 0o755)
     elif receipt.get("hook_created") and dest.exists() and rollout.sha(dest) == receipt["hook_sha"]:
         dest.unlink()
         print("removed %s" % dest)
-    if receipt.get("owner_file_created") and owner.exists():
+    if receipt.get("owner_backup"):
+        hr.install_bytes(owner, Path(receipt["owner_backup"]).read_bytes(), 0o600)
+    elif receipt.get("owner_file_created") and owner.exists():
         owner.unlink()
         print("removed %s" % owner)
+    receipt_path.rename(str(receipt_path) + ".rolledback")
     return 0
 
 
