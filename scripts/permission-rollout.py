@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -345,6 +346,28 @@ def merge(live, base, owners, dev_dirs=()):
 CATCH_ALL_ALLOWS = {"Bash", "Bash(*)", "Bash(:*)", "*", "Edit", "Write", "Read(*)", "mcp__*"}
 
 
+def personal_autonomy_mode(live=None):
+    """The defaultMode the owner recorded in the personal-autonomy owner file, else None. The file must be a regular user-owned file that is not group or
+    world writable and not a symlink, and the SPE-119 hook must be wired in `live` when given: a bare file or a bare mode is not a decision. The environment
+    variable can only switch this off (tests); it never redirects the lookup."""
+    if os.environ.get("CODING_AGENT_PERSONAL_AUTONOMY_FILE"):
+        return None
+    path = os.path.expanduser("~/.config/coding-agent-environment/local/personal-autonomy.json")
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            return None
+        with open(path) as fh:
+            mode = json.load(fh).get("defaultMode")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if mode != "bypassPermissions":
+        return None
+    if live is not None and json.dumps((live.get("hooks") or {}).get("PreToolUse", [])).count("routine-readonly-hook.py") < 3:
+        return None
+    return mode
+
+
 def problems(live, base=None):
     out = []
     p = live.get("permissions", {})
@@ -357,9 +380,10 @@ def problems(live, base=None):
         out.append(f"catch-all allow rule(s) would outrank the classifier: {catch}")
     if p.get("deny"):
         out.append(f"permissions.deny is not empty: {len(p['deny'])} entries")
-    if p.get("defaultMode") != "auto":
-        out.append(f"defaultMode is {p.get('defaultMode')!r}, expected 'auto'")
-    if "bypassPermissions" in json.dumps(live.get("permissions", {})) or live.get("permissions", {}).get("defaultMode") == "bypassPermissions":
+    owner_mode = personal_autonomy_mode(live)  # an owner-recorded personal decision (personal-autonomy-rollout.py) makes that mode intended, not drift
+    if p.get("defaultMode") != (owner_mode or "auto"):
+        out.append(f"defaultMode is {p.get('defaultMode')!r}, expected {(owner_mode or 'auto')!r}")
+    if owner_mode != "bypassPermissions" and ("bypassPermissions" in json.dumps(live.get("permissions", {})) or live.get("permissions", {}).get("defaultMode") == "bypassPermissions"):
         out.append("bypassPermissions is configured")
     for cmd in FORMER_DENY_COMMANDS:
         for pre in ("", "rtk "):
