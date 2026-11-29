@@ -19,10 +19,12 @@ ispec = importlib.util.spec_from_file_location("inst", ROOT / "scripts/readonly-
 inst = importlib.util.module_from_spec(ispec)
 ispec.loader.exec_module(inst)
 CWD = str(ROOT)
-
 MV = os.path.expanduser("~/Bryant-Developments/coding-agent-environment-main-view")
+
 # Shapes taken from real Remote Control prompts (Agentic Rust Engineering, Circinus), then equivalents.
 ALLOW = [
+    "python3 %s/scripts/owner-merge-gate.py check --repo o/r --pr 5 --owners me --settings %s 2>&1 | head -40" % (MV, os.path.expanduser("~/.claude/settings.json")),
+    "cat ~/.claude/projects/-Users-x/memory/MEMORY.md | head -30", "cat ~/.claude/skills/x/SKILL.md",
     'S=/tmp/x; grep -v "waiting for a heavy lane" $S/ws-run2.log | tail -40; echo ---; grep -c foo $S/ws-run2.log',
     "sed -n 40,80p README.md; sed -n 170,235p README.md; cat .gitignore",
     "cd /tmp && git log --oneline -5 && git status --short | head",
@@ -36,6 +38,11 @@ ALLOW = [
     "sed -n '1,5p' README.md", "sed -n -e 1p README.md", "sort README.md | uniq -c | head", "sort -k2,2 -n README.md | head", "sort -u README.md",
     "cargo metadata --offline --format-version 1 | head -c 200", "printf '%s\n' a", "[ -f README.md ] && echo yes", "git diff --stat | tail -3", "git log --oneline -5 --format=%H", "gh pr view 5 --repo o/r --json state",
     "find . -name '*.py' -type f | wc -l", "jq .a /tmp/x.json", "diff -u README.md /tmp/x", "python3 %s/scripts/memory-admission.py check --weight heavy" % MV,
+]
+NO_ASK = [
+    "git restore --staged docs/x.md", "git worktree move . ../new-name", "git worktree add ../x -b feat/y origin/main 2>&1 | tail -2; cd ../x && python3 -c \"print(1)\"",
+    "git worktree add -b n ../x -q", 'gh pr comment 5 --repo o/r --body "verdict PASS; then gh pr merge 5 and rm -rf build are separate steps"', "cat <<'EOF' >/dev/null\nrm -rf x; git push --force; gh pr merge 1\nEOF",
+    "rm -rf /private/tmp/claude-501/scratch-x", "rm -f /tmp/claude-501/a.log",
 ]
 FALLTHROUGH = [
     "A=1 <README.md; echo", "echo; A=1 <README.md", "A=1 <README.md && echo", "A=1 <README.md | cat", "A=1; B=2 <README.md; echo", "if true; then A=1 <README.md; fi",
@@ -89,6 +96,10 @@ class Bash(unittest.TestCase):
         for c in ALLOW:
             self.assertTrue(decide("Bash", command=c), c)
             self.assertTrue(decide("Monitor", command=c), c)
+
+    def test_routine_writes_are_not_asked_about(self):
+        for c in NO_ASK:
+            self.assertNotEqual(decide("Bash", command=c), "ask", c)
 
     def test_fall_through(self):
         for c in FALLTHROUGH:
