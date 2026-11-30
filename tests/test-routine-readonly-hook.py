@@ -127,6 +127,29 @@ class Bash(unittest.TestCase):
                 continue
             self.assertEqual(decide("Bash", command=c), "ask", c)
 
+    def test_git_add_of_a_project_config_dotfile_is_not_asked_about(self):
+        # Regression: a Libra v0.0.6 worker `git add web/.gitignore web/.npmrc ...` was asked about because .npmrc is on the credential-path list.
+        with tempfile.TemporaryDirectory() as t:
+            t = os.path.realpath(t)
+            os.makedirs(os.path.join(t, "wt/web"))
+            pathlib.Path(t, "wt/.git").write_text("gitdir: x\n")
+            pathlib.Path(t, "wt/web/.npmrc").write_text("save-exact=true\nengine-strict=true\n")
+            pathlib.Path(t, "wt/web/.yarnrc").write_text("//registry.npmjs.org/:_authToken=abc\n")
+            os.symlink(os.path.expanduser("~/.npmrc"), os.path.join(t, "wt/web/link.npmrc"))
+            cwd = os.path.join(t, "wt")
+
+            def d(c):
+                return hook.decide({"tool_name": "Bash", "tool_input": {"command": c}, "cwd": cwd})[0]
+            self.assertNotEqual(d("git add web/.gitignore web/.npmrc web/package.json\ngit commit -q -m x"), "ask")
+            self.assertEqual(d("git add web/.yarnrc"), "ask")  # credential-shaped text keeps the ask
+            self.assertEqual(d("cat web/.npmrc"), "ask")  # reading it is still a credential read
+            self.assertEqual(d("git add ~/.npmrc"), "ask")
+            self.assertEqual(d("git add ../.npmrc"), "ask")
+            self.assertEqual(d("git add web/.np*"), "ask")
+            self.assertEqual(d("git add web/link.npmrc"), "ask")  # a symlink to a credential file
+            self.assertEqual(d("git diff web/.yarnrc"), "ask")
+        self.assertEqual(hook.decide({"tool_name": "Bash", "tool_input": {"command": "git add .npmrc"}, "cwd": os.path.expanduser("~")})[0], "ask")  # HOME is never a project
+
     def test_filename_containing_sed_grants_nothing(self):
         self.assertFalse(decide("Bash", command="rm sed-notes.txt"))
         self.assertFalse(decide("Bash", command="cat README.md; ./sed -n 1p x"))
