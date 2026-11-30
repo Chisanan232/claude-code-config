@@ -118,6 +118,32 @@ def secret_hit(word, cwd):
     return False
 
 
+PROJECT_CONFIG_DOTFILE = re.compile(r"(^|/)\.(npmrc|yarnrc)$")
+CONFIG_AUTH_MARKER = re.compile(r"auth|token|password|secret|api[_-]?key|credential|://[^/\s]*:[^/\s@]*@|npm_[A-Za-z0-9]{10,}", re.I)
+
+
+def project_config_dotfile(word, cwd):
+    """True for `git add` of a checked-out project's own .npmrc/.yarnrc that holds no credential-shaped text: staging writes the file into the
+    index and prints nothing, and an ordinary pnpm/npm workspace config (`save-exact`, `engine-strict`) is not a credential store. Anything else
+    about the path (absolute, `..`, glob, symlink, outside a work tree or at HOME, large, or mentioning auth/token/password) keeps the ASK."""
+    try:
+        if not PROJECT_CONFIG_DOTFILE.search(word) or word[0] in "/~-" or re.search(r"[*?\[$`]", word) or ".." in word.split("/") or os.path.islink(os.path.join(cwd, word)):
+            return False
+        home, root = os.path.realpath(HOME), os.path.realpath(cwd)
+        path = os.path.realpath(os.path.join(cwd, word))
+        d = os.path.dirname(path)
+        if not path.startswith(root + os.sep) and path != root or not os.path.isfile(path) or os.path.getsize(path) > 4096 or os.path.dirname(path) == home:
+            return False
+        while d != home and d != os.path.dirname(d) and not os.path.exists(os.path.join(d, ".git")):
+            d = os.path.dirname(d)
+        if d == home or not os.path.exists(os.path.join(d, ".git")):
+            return False
+        with open(path, encoding="utf-8") as fh:
+            return not CONFIG_AUTH_MARKER.search(fh.read())
+    except (OSError, UnicodeDecodeError, IndexError):
+        return False
+
+
 def tokenize(src):
     """-> list of tokens: ('op', ';'|'&&'|'||'|'|') | ('redir', fd, op, targetparts) | ('word', parts, glob). parts: ('lit', s) | ('var', NAME)."""
     toks, i, n = [], 0, len(src)
@@ -627,8 +653,11 @@ def judge(argv, cwd, state):
         gate = os.path.realpath(os.path.join(cwd, tilde(args[0])))
         if CHECKOUT_RE.match(gate) and os.path.isfile(gate):  # a trusted checkout's gate reads these files itself and never prints them
             skip_values = {args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--settings", "--version-policy", "--local-first-config")}
+    staging = prog == "git" and args[:1] == ["add"]  # no global option (-C, --work-tree, --attr-source ...) may precede the verb: it could move the path or change the verb
     for a in args:
         if a in skip_values:
+            continue
+        if staging and project_config_dotfile(a, cwd):
             continue
         secret_hit(tilde(a), cwd)
         if a.startswith("-") and not a.startswith("--") and len(a) > 2:
@@ -945,6 +974,10 @@ def _classify(src, cwd):
             if failed is None and not all(judge(seg_words, c, vars_) for c in cwds):
                 failed = (False, "stage: " + first)
                 continue
+            if failed is not None:  # an unprovable earlier stage must not hide a credential path in a later one
+                for w in seg_words:
+                    for c in cwds:
+                        secret_hit(tilde(w), c)
             stages += 1
         do_count = sum(1 for _, sg in segs if sg and sg[0][0] == "word" and sg[0][1] == [("lit", "do")])
         if failed:
