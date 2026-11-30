@@ -148,6 +148,10 @@ class Bash(unittest.TestCase):
             self.assertEqual(d("git add web/.np*"), "ask")
             self.assertEqual(d("git add web/link.npmrc"), "ask")  # a symlink to a credential file
             self.assertEqual(d("git diff web/.yarnrc"), "ask")
+            self.assertEqual(d("git add web/.npmrc; cat ~/.npmrc"), "ask")  # a later stage is still checked
+            self.assertEqual(d("git add web/.npmrc && cat web/.npmrc"), "ask")
+            self.assertEqual(d("git -C %s add web/.npmrc" % cwd), "ask")  # a global option before the verb forfeits the exemption
+            self.assertEqual(d("git --attr-source add log -p web/.npmrc"), "ask")
         self.assertEqual(hook.decide({"tool_name": "Bash", "tool_input": {"command": "git add .npmrc"}, "cwd": os.path.expanduser("~")})[0], "ask")  # HOME is never a project
 
     def test_filename_containing_sed_grants_nothing(self):
