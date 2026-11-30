@@ -122,13 +122,6 @@ PROJECT_CONFIG_DOTFILE = re.compile(r"(^|/)\.(npmrc|yarnrc)$")
 CONFIG_AUTH_MARKER = re.compile(r"auth|token|password|secret|api[_-]?key|credential|://[^/\s]*:[^/\s@]*@|npm_[A-Za-z0-9]{10,}", re.I)
 
 
-def git_verb(args):
-    i = 0
-    while i < len(args) and args[i].startswith("-"):
-        i += 2 if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path") else 1
-    return args[i] if i < len(args) else ""
-
-
 def project_config_dotfile(word, cwd):
     """True for `git add` of a checked-out project's own .npmrc/.yarnrc that holds no credential-shaped text: staging writes the file into the
     index and prints nothing, and an ordinary pnpm/npm workspace config (`save-exact`, `engine-strict`) is not a credential store. Anything else
@@ -660,7 +653,7 @@ def judge(argv, cwd, state):
         gate = os.path.realpath(os.path.join(cwd, tilde(args[0])))
         if CHECKOUT_RE.match(gate) and os.path.isfile(gate):  # a trusted checkout's gate reads these files itself and never prints them
             skip_values = {args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--settings", "--version-policy", "--local-first-config")}
-    staging = prog == "git" and git_verb(args) == "add"
+    staging = prog == "git" and args[:1] == ["add"]  # no global option (-C, --work-tree, --attr-source ...) may precede the verb: it could move the path or change the verb
     for a in args:
         if a in skip_values:
             continue
@@ -981,6 +974,10 @@ def _classify(src, cwd):
             if failed is None and not all(judge(seg_words, c, vars_) for c in cwds):
                 failed = (False, "stage: " + first)
                 continue
+            if failed is not None:  # an unprovable earlier stage must not hide a credential path in a later one
+                for w in seg_words:
+                    for c in cwds:
+                        secret_hit(tilde(w), c)
             stages += 1
         do_count = sum(1 for _, sg in segs if sg and sg[0][0] == "word" and sg[0][1] == [("lit", "do")])
         if failed:
