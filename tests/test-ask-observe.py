@@ -110,6 +110,21 @@ class Categorize(Observe):
             got = self.cat(command)
             self.assertEqual((got["category"], got["shape"]), (cat, shape), command)
 
+    def test_edge_inputs_never_raise_and_are_bounded(self):
+        import time
+        for bad in ("", "   ", "FOO=bar", "cd", "cd x", "cd x &&", "rtk", "uv", 5, None, ["a"]):
+            self.assertIn("category", self.cat(bad))
+        started = time.time()
+        self.assertEqual(self.cat("A=1 " * 100000 + "git status")["category"], "other")
+        self.assertLess(time.time() - started, 1.0)
+        self.assertEqual(self.cat("ls &> out.txt")["shape"], ["redirect"])
+
+    def test_secret_in_env_prefix_or_cd_path_is_not_recorded(self):
+        self.hook('PermissionRequest', {'command': 'TOKEN=sk-SECRET-9 cd /Users/me/private && git push origin x'})
+        blob = json.dumps(self.rows())
+        self.assertNotIn('SECRET', blob)
+        self.assertNotIn('/Users/me', blob)
+
     def test_record_carries_category_and_mode_but_no_argument_text(self):
         self.hook('PermissionRequest', {'command': "git commit -m 'token sk-SECRET-123 /Users/me/private'"}, permission_mode='auto')
         blob = json.dumps(self.rows())
