@@ -47,6 +47,7 @@ _SECRET_RE = re.compile("|".join([
     r"^/(private/)?etc/(shadow|sudoers|master\.passwd)", r"^/proc/", r"^/dev/(?!null$)",
 ]), re.I)
 _HOME_CLAUDE = (os.path.join(HOME, ".claude"), os.path.join(HOME, ".claude.json"))
+_CLAUDE_DIAG = re.compile(re.escape(os.path.join(os.path.realpath(HOME), ".claude")) + r"/(hooks/[^/]+\.(py|sh|md)$|owner-merge-runner-allowlist\.json$|owner-merge-evidence/[^/]+\.json$)")  # code and non-secret merge records: reading them is a diagnostic, not a disclosure
 _CLAUDE_DOCS = re.compile(re.escape(os.path.join(os.path.realpath(HOME), ".claude")) + r"/(projects/[^/]+/memory/|skills/|agents/|commands/|rules/|CLAUDE\.md$|RTK\.md$)")
 
 
@@ -87,6 +88,8 @@ def _secret_hit(word, cwd):
             return True
         if _CLAUDE_DOCS.match(c) and c.endswith(".md") and not _SECRET_RE.search(c):
             continue  # memory notes, skills, agents and rules are documentation, not credentials
+        if _CLAUDE_DIAG.match(c) and "/.." not in c:
+            continue
         cl = c.lower()  # APFS is case-insensitive by default
         if any(cl == r.lower() or cl.startswith(r.lower() + "/") or (r.endswith(".json") and cl.startswith(r.lower())) for r in _HOME_CLAUDE):
             return True
@@ -865,6 +868,60 @@ STRUCT_PREFIX = {"until", "while", "if", "elif", "then", "else", "do", "!"}
 SAFE_LOOP_CMD = ("read",)
 
 
+PY_HEREDOC = re.compile(r"((?:rtk\s+)?(?:uv\s+run\s+)?python[0-9.]*(?:\s+-[IuBsE]+)*(?:\s+-)?)[ \t]*<<-?[ \t]*(['\"])(\w+)\2([^\n]*)\n(.*?)\n[ \t]*\3[ \t]*(?=\n|$)", re.S)
+DATA_HEREDOC = re.compile(r"(?m)^([ \t]*cat[ \t]+>>?[ \t]*[A-Za-z0-9._/@+=,~-]+)[ \t]*<<-?[ \t]*(['\"])(\w+)\2[ \t]*\n(.*?)\n[ \t]*\3[ \t]*(?=\n|$)", re.S)
+PY_EXEC = re.compile(r"os\.(system|popen|exec\w*|spawn\w*)|subprocess|Popen|pty\.spawn")
+LEADING_ASSIGN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=([A-Za-z0-9._/@+=,-]+)[ \t]*(?:;|&&)")
+SCRATCH_RM = re.compile(r"(?<![\w./-])rm((?:[ \t]+-[A-Za-z]+)+)((?:[ \t]+[^\s;&|<>()`'\"\\]+)+)[ \t]*(?=;|&&|\|\||\n|$)")
+LINK_MAKERS = re.compile(r"(?<![\w./-])(ln|mv|rsync|ditto|install)\b|\bos\.(symlink|link|rename)\b")
+SCRATCH_PKILL = re.compile(r"(?<![\w./-])pkill[ \t]+-f[ \t]+(/[A-Za-z0-9._/@+=,-]+)[ \t]*(?=;|&&|\|\||\n|$)")
+
+
+def neutralize_safe_parts(src, cwd):
+    """Rewrite parts that the Python-execution and scratchpad policies already authorize to an inert unknown command (the hook falls through to the normal decision, it never allows them), so the coarse keyword scan cannot ask about them.
+    1. The body of a quoted-delimiter heredoc fed to python: code the owner authorized Python to run (python-exec-policy v1). Its words are not scanned
+       unless the body itself shells out (os.system, subprocess, ...) AND mentions a dangerous operation.
+    2. `rm -rf` of operands that all sit strictly inside a temp root (rm_only_in_scratch: no symlink, no `..`, no glob), a variable allowed only when
+       assigned a literal path at the start of the same command.
+    3. The body of `cat > file <<'X'`: text being written, not executed (a later run of that file is judged as its own command).
+    4. `pkill -f /absolute/path/inside/a/temp/root`: a precise target, never a bare process name.
+    Everything else keeps the original ask. Never raises."""
+    try:
+        def _py(m):
+            body = m.group(5)
+            if PY_EXEC.search(body) and COARSE_DANGER.search(body):
+                return m.group(0)
+            return m.group(1) + " <<'%s'%s\npass\n%s" % (m.group(3), m.group(4), m.group(3))
+        out = PY_HEREDOC.sub(_py, src)
+        out = DATA_HEREDOC.sub(lambda m: m.group(1) + " <<'%s'\ndata\n%s" % (m.group(3), m.group(3)), out)  # `cat > file <<'X'` writes text; the words in it run nothing
+        env, rest = {}, out
+        while True:
+            m = LEADING_ASSIGN.match(rest)
+            if not m:
+                break
+            env[m.group(1)] = m.group(2)
+            rest = rest[m.end():]
+
+        def _rm(m):
+            ops = []
+            for o in m.group(2).split():
+                v = re.fullmatch(r"\$(\w+)|\$\{(\w+)\}", o)
+                if v:
+                    o = env.get(v.group(1) or v.group(2), o)
+                ops.append(o)
+            if not re.search(r"[rRf]", m.group(1)) or not rm_only_in_scratch(["-r"] + ops, cwd):
+                return m.group(0)
+            return "policy-neutralized"  # an unknown command: the hook neither allows nor asks, the normal decision applies
+        if not LINK_MAKERS.search(out):  # a link or move made earlier in the same command could redirect the delete after the symlink check above
+            out = SCRATCH_RM.sub(_rm, out)
+
+        def _pk(m):
+            return "policy-neutralized" if rm_only_in_scratch(["-r", m.group(1)], cwd) else m.group(0)
+        return SCRATCH_PKILL.sub(_pk, out)
+    except Exception:  # noqa: BLE001 - a rewrite failure must keep the original, stricter text
+        return src
+
+
 def classify_command(src, cwd):
     """-> (True, reason) when every stage of `src` is read-only, (False, why) when it is not provable, ("ask", why) for an operation the owner must authorize."""
     res = _classify(src, cwd)
@@ -1061,7 +1118,7 @@ def decide(event):
         cmd = tin.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             return None, "no-command"
-        return classify_command(cmd, cwd)
+        return classify_command(neutralize_safe_parts(cmd, cwd), cwd)
     if tool in ("Agent", "Task"):
         return classify_agent(tin)
     if tool == "Read":
@@ -1072,6 +1129,9 @@ def decide(event):
         ch = os.path.join(os.path.realpath(HOME), ".claude")
         if re.match(re.escape(ch) + r"/(projects/[^/]+/memory/|skills/|agents/|commands/|rules/|CLAUDE\.md$|RTK\.md$)", rp) and "/.." not in path and rp.endswith(".md") and not _SECRET_RE.search(rp):
             return True, "native-read-claude-docs"  # memory notes, skills, agents and rules are documentation, not credentials
+        sid = str(event.get("session_id") or "")
+        if len(sid) >= 8 and re.fullmatch(r"[A-Za-z0-9-]+", sid) and ".." not in path.split("/") and re.fullmatch(re.escape(ch) + r"/projects/[^/]+/" + re.escape(sid) + r"/tool-results/[^/]+", rp):
+            return True, "own-tool-results"  # this session's own saved tool output, never another session's
         try:
             secret_hit(tilde(path), cwd)
         except SecretRead:
@@ -1108,6 +1168,24 @@ def log(event, ok, why):
         pass
 
 
+ASK_TEXT = {
+    "credential-path": "routine-readonly-hook: this reads a credential, key store or protected Claude Code config; approve only if intended",
+    "credential-in-message": "routine-readonly-hook: the message text looks like a credential; approve only if intended",
+    "credential-in-jira-write": "routine-readonly-hook: the Jira text looks like a credential; approve only if intended",
+    "dangerous-keyword": "routine-readonly-hook: the command contains a delete, process-kill, worktree or force-push operation it cannot prove safe; approve only if intended",
+    "recursive-or-forced-delete": "routine-readonly-hook: recursive or forced delete outside a disposable temp directory; approve only if intended",
+    "process-kill": "routine-readonly-hook: process termination; target a precise /absolute/path pattern or a PID you own, never a bare name",
+    "gh-destructive": "routine-readonly-hook: gh pr merge or repo/release delete is owner-gated; use the printed owner-merge-runner command",
+    "worktree-change": "routine-readonly-hook: git worktree remove/prune/move; approve only if the worktree is yours and inactive",
+    "force-or-delete-push": "routine-readonly-hook: force or delete push; approve only if intended",
+    "discard-work": "routine-readonly-hook: discards uncommitted work; approve only if intended",
+}
+
+
+def ask_text(why):
+    return ASK_TEXT.get(why) or "routine-readonly-hook: this operation needs owner authorization (%s)" % re.sub(r"[^A-Za-z0-9 _.:/-]", "", str(why))[:60]
+
+
 def main():
     try:
         event = json.load(sys.stdin)
@@ -1119,7 +1197,7 @@ def main():
     log(event, ok, why)
     if ok == "ask":
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
-                                                  "permissionDecisionReason": "this command reads a credential or key store; approve only if intended"}}))
+                                                  "permissionDecisionReason": ask_text(why)}}))
     elif ok:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                                   "permissionDecisionReason": "routine read-only operation (%s)" % why}}))
