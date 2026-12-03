@@ -83,7 +83,7 @@ def input_key(tool_input, directory=None):
 def command_key(command, directory=None):
     """Keyed hash of the shell command text only (not description or other fields), so identical commands repeat
     the same value across sessions on this install without storing the command. Same per-install key as input_key."""
-    return hmac.new(_key_secret(directory or observe_dir()), str(command).encode(), hashlib.sha256).hexdigest()[:16]
+    return hmac.new(_key_secret(directory or observe_dir()), str(command).encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()[:16]
 
 
 def preview(tool_input):
