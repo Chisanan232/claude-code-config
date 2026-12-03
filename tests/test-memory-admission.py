@@ -660,6 +660,27 @@ class StateFile(unittest.TestCase):
             self.assertIn("corrupt", problem)
 
 
+    def test_huge_integers_in_any_numeric_field_latch_without_raising(self):
+        self.path.parent.mkdir()
+        big = "9" * 400
+        for body in ('{"latched":false,"ok_streak":0,"last_ok":%s,"levels":[1]}' % big,
+                     '{"latched":false,"ok_streak":%s,"last_ok":1.0,"levels":[1]}' % big,
+                     '{"latched":false,"ok_streak":0,"last_ok":1.0,"levels":[%s]}' % big,
+                     '{"latched":false,"ok_streak":0,"last_ok":-%s,"levels":[1]}' % big):
+            self.path.write_text(body)
+            st, problem = ma.load_state(self.path)
+            self.assertTrue(st["latched"], body)
+            self.assertIn("corrupt", problem)
+
+    def test_decide_resets_a_huge_last_ok_instead_of_raising(self):
+        _, st = ma.decide("heavy", metrics(level=4), None, 0.0)
+        st["last_ok"] = 10 ** 400
+        v, st = ma.decide("heavy", metrics(level=1), st, 1000.0)
+        self.assertTrue(st["latched"])          # a tampered clock restarts hysteresis: one good check never releases
+        self.assertEqual(st["ok_streak"], 1)
+        self.assertLess(st["last_ok"], 1e12)
+
+
 class Cli(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp(prefix="ma-cli-"))
@@ -679,6 +700,12 @@ class Cli(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(json.loads(out)["admit"])
         rc, out = self.run_cli(["check", "--weight", "heavy", "--state", self.state, "--json"], level=4)
+        self.assertEqual(rc, 77)
+        self.assertFalse(json.loads(out)["admit"])
+
+    def test_check_with_huge_state_integers_refuses_and_does_not_raise(self):
+        pathlib.Path(self.state).write_text('{"latched":false,"ok_streak":0,"last_ok":%s,"levels":[1]}' % ("9" * 400))
+        rc, out = self.run_cli(["check", "--weight", "heavy", "--state", self.state, "--json"])
         self.assertEqual(rc, 77)
         self.assertFalse(json.loads(out)["admit"])
 
