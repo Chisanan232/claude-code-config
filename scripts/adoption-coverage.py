@@ -30,15 +30,18 @@ LEGACY_FORMAT = re.compile(r'<emoji>\s*<?scope>?\s*:|(?:✨|🐛|♻️|✅|📝
 SQUASH = re.compile(r'squash', re.IGNORECASE)
 # Strong negations attach to squash anywhere in the same sentence; weak ones ("no", "not") only when they sit right
 # next to it, because `squash all PRs (no merge commits)` and `squash, not rebase` negate something else.
-STRONG_NEGATION = re.compile(r"\b(?:never|disabled|forbidden|prohibit\w*|destroy\w*|avoid|instead of|rather than)\b",
+STRONG_NEGATION = re.compile(r"\b(?:never|disabled|forbidden|prohibit\w*|destroy\w*|avoid|instead of|rather than|turned off|(?:is|are)\s+off|"
+                             r"can(?:not|['\u2019]t)|banned|unsupported|rejected|blocked|restricted|(?:isn|aren)['\u2019]t(?:\s+\w+)?\s+allowed)\b",
                              re.IGNORECASE)
+# `instead of` / `rather than` negate what FOLLOWS them: `Use squash instead of merge commits` permits squash.
+CONTRAST = re.compile(r"\b(?:instead of|rather than)\b", re.IGNORECASE)
 WEAK_NEGATION = re.compile(r"\b(?:no|not|don['\u2019]t|without)\b", re.IGNORECASE)
 # Three-part branch form: the ticket is followed directly by the summary, with no <type> segment.
 BRANCH_THREE_PART = re.compile(r'<ticket(?:-?id|-?number)?>/<(?:short|summary)', re.IGNORECASE)
 MAX_BYTES = 1 << 20
 
 
-OTHER_TERM = re.compile(r"\b(?:rebase\w*|merge commits?|force|fast-forward)\b", re.IGNORECASE)
+OTHER_TERM = re.compile(r"\b(?:rebase\w*|merge[- ]commits?|force|fast-forward)\b", re.IGNORECASE)
 NEGATION_WORD = r"(?:never|disabled|forbidden|prohibit\w*|destroy\w*|avoid|no|not|don['\u2019]t|without)"
 SAME_SUBJECT = re.compile(r"^(?:it|this|they|squash\w*|" + NEGATION_WORD + r")\b", re.IGNORECASE)
 
@@ -61,6 +64,16 @@ def attached_after(after):
     return (head + " " + tail)[:80]
 
 
+def negation_attached_before(before):
+    """A negation in the 40 characters before `squash` negates it unless a merge-commit or rebase term sits between the negation and
+    `squash`: `Never use merge commits, squash all PRs` and `We do not merge-commit, we squash merge` negate the other term."""
+    window = before[-40:]
+    for match in STRONG_NEGATION.finditer(window):
+        if not OTHER_TERM.search(window[match.end():]):
+            return True
+    return False
+
+
 def permits_squash(clause):
     """Names squash with no negation attached to it. `never rebase. Squash all PRs`, `Squash merge, not rebase` and
     `squash all PRs (no merge commits)` still permit; `never squash`, `squash is disabled`, `Squash and rebase
@@ -69,8 +82,10 @@ def permits_squash(clause):
         before = re.split(r'[.!?]', clause[:hit.start()])[-1]
         after = re.split(r'[.!?]', clause[hit.end():])[0]
         near_after = re.split(r'[,(]', after)[0][:20]
-        if (STRONG_NEGATION.search(before[-40:]) or STRONG_NEGATION.search(attached_after(after))
-                or WEAK_NEGATION.search(before[-30:]) or WEAK_NEGATION.search(near_after)):
+        attached = CONTRAST.sub("", attached_after(after))
+        weak_before = [m for m in WEAK_NEGATION.finditer(before[-30:]) if not OTHER_TERM.search(before[-30:][m.end():])]
+        if (negation_attached_before(before) or STRONG_NEGATION.search(attached) or weak_before
+                or WEAK_NEGATION.search(near_after)):
             continue
         return True
     return False
