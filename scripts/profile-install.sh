@@ -40,6 +40,10 @@ fi
 if [[ "${1:-}" == "--frontend" ]]; then
     exec python3 "$REPO_ROOT/scripts/visual-skills.py" "$@"
 fi
+if [[ "${1:-}" == "--vtd" ]]; then
+    shift
+    exec python3 "$REPO_ROOT/scripts/vtd-skill.py" "$@"
+fi
 if [[ "${1:-}" == "--visuals" ]]; then
     shift
     exec python3 "$REPO_ROOT/scripts/visual-skills.py" "$@"
