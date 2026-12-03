@@ -5,6 +5,8 @@ The skill's canonical source is its own repository. This tool only reads the
 pin in codex/vtd-skill.json, fetches that exact tag, verifies it resolves to
 the pinned commit and VERSION, then runs the skill's own installer.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import re
@@ -25,6 +27,8 @@ def load_pin(root: Path) -> dict:
     for field in ("repository", "tag", "revision", "version"):
         if not isinstance(pin.get(field), str) or not pin[field]:
             raise VtdError(f"pin is missing {field}")
+    if pin["repository"].startswith("-") or not pin["repository"].startswith("https://"):
+        raise VtdError("pin repository must be an https URL")
     if not HEX40.match(pin["revision"]):
         raise VtdError("pin revision must be a full 40-hex commit")
     if pin["tag"] != "v" + pin["version"]:
@@ -51,10 +55,13 @@ def run_installer(src: Path, action: str, target: str, home: Path | None) -> str
 
 def fetch(pin: dict, dest: Path, repository: str) -> Path:
     src = dest / "src"
-    git(["clone", "--quiet", "--depth=1", "--branch", pin["tag"], repository, str(src)])
+    if repository.startswith("-"):
+        raise VtdError("repository must not start with a dash")
+    git(["clone", "--quiet", "--depth=1", "--branch", pin["tag"], "--", repository, str(src)])
     if git(["rev-parse", "HEAD"], cwd=src) != pin["revision"]:
         raise VtdError("fetched tag does not resolve to the pinned revision")
-    if (src / "VERSION").read_text().strip() != pin["version"]:
+    version_file = src / "VERSION"
+    if not version_file.is_file() or version_file.read_text().strip() != pin["version"]:
         raise VtdError("fetched VERSION does not match the pin")
     return src
 
