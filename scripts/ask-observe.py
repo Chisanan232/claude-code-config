@@ -89,13 +89,58 @@ def preview(tool_input):
     return ""
 
 
+SUBCOMMAND_PROGRAMS = {"git": {"commit", "push", "add", "worktree", "merge", "rebase", "checkout", "switch", "status", "diff", "log", "fetch", "pull", "branch", "reset", "clean", "stash", "tag", "show", "rev-parse", "remote", "config"},
+                       "gh": {"pr", "issue", "run", "api", "repo", "release", "auth"},
+                       "cargo": {"build", "test", "clippy", "fmt", "nextest", "run", "check", "publish", "install"},
+                       "uv": {"run", "pip", "publish", "sync", "tool"}}
+WORKTREE_ACTIONS = {"add", "remove", "prune", "move", "list", "lock", "unlock", "repair"}
+PY_PROGRAM = re.compile(r"^python[0-9.]*$")
+MODES = {"default", "acceptEdits", "auto", "plan", "bypassPermissions", "dontAsk"}
+SHAPE_MARKERS = (("compound", re.compile(r"&&|\|\||;|\n")), ("pipe", re.compile(r"(?<!\|)\|(?!\|)")), ("heredoc", re.compile(r"<<")),
+                 ("subst", re.compile(r"\$\(|`|<\(|>\(")), ("redirect", re.compile(r"(?<![<>&|])>{1,2}(?!&)(?!\s*/dev/null)")))
+ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def categorize(command):
+    """Privacy-safe operation category for a shell command: allowlisted program/subcommand names and syntax-shape flags only.
+    No argument, path, URL or value is ever returned, so it cannot carry a secret or private data."""
+    words = str(command).split()
+    shape = [name for name, rx in SHAPE_MARKERS if rx.search(str(command))]
+    while words and (ENV_ASSIGN.match(words[0]) or (words[0] == "cd" and len(words) > 2 and words[2] == "&&")):
+        words = words[3:] if words[0] == "cd" else words[1:]
+    rtk = bool(words) and os.path.basename(words[0]) == "rtk"
+    if rtk:
+        words = words[1:]
+    prog = os.path.basename(words[0]) if words else ""
+    rest = words[1:]
+    if rtk and prog == "proxy":
+        return {"category": "rtk:proxy", "rtk": True, "shape": shape}
+    if PY_PROGRAM.match(prog) or (prog == "uv" and rest[:1] == ["run"]):
+        cat = "python"
+    elif prog == "git" and "worktree" in rest[:3]:
+        action = next((w for w in rest[rest.index("worktree") + 1:][:2] if w in WORKTREE_ACTIONS), "")
+        cat = "git:worktree" + (":" + action if action else "")
+    elif prog in SUBCOMMAND_PROGRAMS:
+        sub = next((w for w in rest[:4] if w in SUBCOMMAND_PROGRAMS[prog]), "")
+        cat = prog + (":" + sub if sub else "")
+        if prog == "gh" and sub == "pr" and "merge" in rest[:4]:
+            cat = "gh:pr:merge"
+    elif prog in PROGRAMS:
+        cat = prog
+    else:
+        cat = "other"
+    return {"category": cat, "rtk": rtk, "shape": shape}
+
+
 def sanitize(payload, at):
     event = str(payload.get("hook_event_name", ""))[:40]
     tool_input = payload.get("tool_input")
     return {"at": at, "event": event, "session": str(payload.get("session_id", ""))[:80], "tool": str(payload.get("tool_name", ""))[:120],
             "key": input_key(tool_input) if tool_input is not None else None, "preview": preview(tool_input) if tool_input is not None else "",
             "tool_use_id": str(payload.get("tool_use_id") or "")[:80] or None,  # PermissionRequest carries none; never invented
-            "notification_type": str(payload.get("notification_type") or "")[:40] or None}
+            "notification_type": str(payload.get("notification_type") or "")[:40] or None,
+            "mode": payload.get("permission_mode") if payload.get("permission_mode") in MODES else None,
+            **(categorize(tool_input["command"]) if isinstance(tool_input, dict) and tool_input.get("command") else {})}
 
 
 def append(directory, record):
@@ -130,7 +175,7 @@ def report(rows, at):
     for row in rows:
         k = (row.get("session"), row.get("tool"), row.get("key"))
         if row["event"] in PROMPT_EVENTS:
-            entry = {"prompted_at": row["at"], "session": row["session"], "tool": row["tool"], "key": row["key"], "preview": row["preview"],
+            entry = {"prompted_at": row["at"], "session": row["session"], "tool": row["tool"], "key": row["key"], "preview": row["preview"], "category": row.get("category"), "shape": row.get("shape"), "mode": row.get("mode"),
                      "outcome": "PROMPTED_NO_RESULT", "result_at": None}
             open_prompts.setdefault(k, []).append(entry)
             out.append(entry)
@@ -141,7 +186,7 @@ def report(rows, at):
                 waiting["result_at"] = row["at"]
                 waiting["outcome"] = "RAN_AFTER_OPEN_PROMPT" if row["event"] == "PostToolUse" else "FAILED_AFTER_OPEN_PROMPT"
             else:
-                out.append({"prompted_at": None, "session": row["session"], "tool": row["tool"], "key": row["key"], "preview": row["preview"],
+                out.append({"prompted_at": None, "session": row["session"], "tool": row["tool"], "key": row["key"], "preview": row["preview"], "category": row.get("category"), "shape": row.get("shape"), "mode": row.get("mode"),
                             "outcome": "RAN_WITHOUT_PROMPT", "result_at": row["at"]})
     for e in out:
         if e["outcome"] == "PROMPTED_NO_RESULT":
