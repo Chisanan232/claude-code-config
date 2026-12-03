@@ -77,16 +77,11 @@ baseline to `bypassPermissions`; a personal machine records its own decision, be
 
 **Personal-machine autonomy (owner decision 2026-11-29, final).** The owner of this
 machine runs `bypassPermissions` for personal development sessions.
-`scripts/personal-autonomy-rollout.py plan|apply|verify|rollback` sets
-`permissions.defaultMode`, installs the SPE-119 hook (it answers ask, never deny,
-for credential reads, process kills, recursive or forced deletes, force pushes, hard
-resets, ref deletes, `gh pr merge` and force or overwrite worktree variants; measured
-to stop the command in bypassPermissions) and writes
-`~/.config/coding-agent-environment/local/personal-autonomy.json`. With that owner
-file present (regular, user-owned, not group or world writable) and the hook wired three
-times in the live settings, `sync-check.sh` and `permission-rollout.py` treat the recorded
-mode as intended instead of drift. The file suppresses drift reports; it is not enforcement,
-because the same user (and an agent running as that user) can write it. No ask rule is removed, so the table below still holds.
+The decision is recorded in
+`~/.config/coding-agent-environment/local/personal-autonomy.json`. The SPE-119 read-only hook that once accompanied it, and the installer that wired it
+(`personal-autonomy-rollout.py`), are permanently retired (ADR 0027); the decision file alone is what `sync-check.sh` and `permission-rollout.py` read.
+With that owner file present (regular, user-owned, not group or world writable), they treat the recorded mode as intended instead of drift. The file suppresses drift reports; it is not enforcement,
+because the same user (and an agent running as that user) can write it. No ask rule is removed by it, so the table below still holds.
 The shared lint (`workstation-policy.py`) keeps rejecting `bypassPermissions` in
 candidate settings files: it guards shared profiles, not this machine's own decision.
 
