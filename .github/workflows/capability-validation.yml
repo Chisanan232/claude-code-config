@@ -100,8 +100,9 @@ jobs:
     # tests/test-qa-hop-install.py fails with `regular expressions are not supported` on the
     # QA-hop sudoers argument regex (verified 2026-12-03, SPE-174). The rule targets macOS sudo 1.9.x
     # and needs the regex for its exact-argv property, so the check is not relaxed. Pinned
-    # deliberately to ubuntu-24.04 (visudo 1.9.15p5, parses OK). Review this pin on 2027-03-01, when
-    # ubuntu-24.04 reaches its end of standard support, or if the QA hop is revived, whichever is first.
+    # deliberately to ubuntu-24.04 (visudo 1.9.15p5, parses OK). Review this pin by 2027-06-01 (a date
+    # set by this repository, not a vendor date), when GitHub deprecates the ubuntu-24.04 runner image,
+    # or if the QA hop is revived, whichever is first.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
