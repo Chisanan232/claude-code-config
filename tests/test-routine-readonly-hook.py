@@ -241,6 +241,72 @@ class OtherTools(unittest.TestCase):
         self.assertEqual(decide("mcp__claude_ai_Atlassian_Rovo__addCommentToJiraIssue", body="key AKIA" + "A" * 16), "ask")
 
 
+class FalseAsks(unittest.TestCase):
+    """HORO-2886: asks the owner never needed (python heredoc words, temp-dir cleanup, own tool results) are gone; every real gate stays."""
+    SCR = "/private/tmp/claude-501/-Users-bryant-X/SESSIONID1/scratchpad"
+    SID = "SESSIONID1"
+
+    def d(self, command, sid=SID):
+        return hook.decide({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": CWD, "session_id": sid})[0]
+
+    def test_python_heredoc_body_words_do_not_ask(self):
+        self.assertIsNot(self.d("python3 - <<'EOF'\n# do not kill, rm -rf nothing\nprint('kill rm -rf')\nEOF"), "ask")
+        self.assertIsNot(self.d("rtk uv run python - <<'EOF'\nprint('pkill')\nEOF"), "ask")
+
+    def test_python_that_shells_out_to_a_dangerous_operation_still_asks(self):
+        self.assertEqual(self.d("python3 - <<'EOF'\nimport subprocess\nsubprocess.run('rm -rf /Users/x/y', shell=True)\nEOF"), "ask")
+        self.assertEqual(self.d("python3 - <<'EOF'\nimport os\nos.system('pkill -f x')\nEOF"), "ask")
+
+    def test_other_heredoc_consumers_and_dangerous_openers_still_ask(self):
+        self.assertEqual(self.d("bash <<'EOF'\nrm -rf /Users/x/y\nEOF"), "ask")
+        self.assertEqual(self.d("pkill -f mutate.py; python3 - <<'EOF'\nprint(1)\nEOF"), "ask")
+        self.assertEqual(self.d("rm -rf /Users/x/y; python3 - <<'EOF'\nprint(1)\nEOF"), "ask")
+
+    def test_text_written_with_cat_heredoc_does_not_ask_but_running_it_does(self):
+        self.assertIsNot(self.d("cat > /tmp/notes.md <<'EOF'\nstep: rm -rf build; pkill -f x; git push --force\nEOF"), "ask")
+        self.assertEqual(self.d("cat > /tmp/notes.md <<'EOF'\nx\nEOF\nrm -rf /Users/x/y"), "ask")
+        self.assertEqual(self.d("bash <<'EOF'\nrm -rf /Users/x/y\nEOF"), "ask")
+        self.assertEqual(self.d("cat <<EOF | bash\nrm -rf /Users/x/y\nEOF"), "ask")
+
+    def test_temp_dir_cleanup_in_a_compound_command_falls_through(self):
+        for c in ("S=%s/w; rm -rf $S && mkdir -p $S && cargo new --lib a 2>&1 | tail -3" % self.SCR, "rm -rf %s/w && mkdir -p %s/w" % (self.SCR, self.SCR)):
+            self.assertIs(self.d(c), False, c)  # no hook decision: the normal permission decision applies, the hook never allows a delete
+
+    def test_cleanup_that_is_not_provably_temp_still_asks(self):
+        for c in ("rm -rf /Users/bryant/Bryant-Developments/x && mkdir y", "rm -rf $S && mkdir -p $S", "rm -rf /private/tmp && mkdir y", "rm -rf %s/../x && mkdir y" % self.SCR,
+                  "rm -rf %s/*  && mkdir y" % self.SCR, "S=/Users/bryant/x; rm -rf $S && mkdir y", "ln -s ~ /tmp/zz; rm -rf /tmp/zz/sub && mkdir y"):
+            self.assertEqual(self.d(c), "ask", c)
+
+    def test_pkill_needs_a_precise_temp_path(self):
+        self.assertIs(self.d("pkill -f %s/mutate.py; echo ok" % self.SCR), False)
+        self.assertEqual(self.d("pkill -f mutate.py"), "ask")
+        self.assertEqual(self.d("pkill -f /Users/bryant/x/mutate.py"), "ask")
+        self.assertEqual(self.d("kill -9 1234; echo ok"), "ask")
+
+    def test_only_this_sessions_tool_results_are_readable(self):
+        base = os.path.expanduser("~/.claude/projects/-Users-bryant-Bryant-Developments-libra")
+        def read(path, sid=self.SID):
+            return hook.decide({"tool_name": "Read", "tool_input": {"file_path": path}, "cwd": CWD, "session_id": sid})
+        self.assertEqual(read(base + "/SESSIONID1/tool-results/a.txt"), (True, "own-tool-results"))
+        self.assertEqual(read(base + "/OTHERSESS1/tool-results/a.txt")[0], "ask")
+        self.assertEqual(read(base + "/SESSIONID1.jsonl")[0], "ask")
+        self.assertEqual(read(base + "/SESSIONID1/tool-results/../x.txt")[0], "ask")
+        self.assertEqual(read(base + "/SESSIONID1/tool-results/a.txt", sid="")[0], "ask")
+
+    def test_governance_diagnostics_are_readable_but_settings_and_secrets_are_not(self):
+        for c in ("cat ~/.claude/owner-merge-runner-allowlist.json", "cat ~/.claude/hooks/routine-readonly-hook.py | head -5", "ls ~/.claude/owner-merge-evidence/x.json"):
+            self.assertIsNot(self.d(c), "ask", c)
+        for c in ("cat ~/.claude/settings.json", "cat ~/.claude/settings.local.json", "cat ~/.claude/projects/-Users-x/abc.jsonl", "cat ~/.claude/hooks/../settings.json"):
+            self.assertEqual(self.d(c), "ask", c)
+
+    def test_each_reason_has_its_own_text_and_only_credentials_say_credential(self):
+        for why in ("recursive-or-forced-delete", "process-kill", "gh-destructive", "worktree-change", "dangerous-keyword", "discard-work"):
+            self.assertNotIn("credential", hook.ask_text(why), why)
+        self.assertIn("credential", hook.ask_text("credential-path"))
+        self.assertIn("owner-merge-runner", hook.ask_text("gh-destructive"))
+        self.assertTrue(hook.ask_text("something-new").startswith("routine-readonly-hook:"))
+
+
 class Output(unittest.TestCase):
     def run_hook(self, event):
         with tempfile.TemporaryDirectory() as t:
