@@ -64,15 +64,16 @@ def attached_after(after):
     return (head + " " + tail)[:80]
 
 
-OBJECT_AFTER = re.compile(r"\s*(?:merg\w*\s+)?(?:all|every\w*|each|any|pull|prs?)\b", re.IGNORECASE)
+# `squash` ends its clause or continues the coordinated list (`... or squash`, `squash merges or force`); anything else after it is its own predicate.
+LIST_END = re.compile(r"\s*(?:merg\w*\s*)?(?:$|[,/)]|(?:or|and|nor)\b)", re.IGNORECASE)
 LIST_JOIN = re.compile(r"^[\s,]*(?:or|nor|/)[\s,]*(?:use\s+)?$", re.IGNORECASE)
-SOFT_JOIN = re.compile(r"^[\s,]*(?:and)?[\s,]*(?:use\s+)?$", re.IGNORECASE)
+SOFT_JOIN = re.compile(r"^[\s,]*(?:and)?[\s,]*$", re.IGNORECASE)
 
 
 def negation_carries(window, pattern, after, near):
     """True when a `pattern` negation inside `window` (the text before `squash`) is aimed at `squash`. Without a merge-commit or rebase
     term between them it is. With one between, it is aimed at that term unless `squash` joins the same coordinated list:
-    `or`/`nor`/`/` always joins (`Never rebase or squash`), a bare comma or `and` joins unless `squash` then takes its own object
+    `or`/`nor`/`/` always joins (`Never rebase or squash`), a bare comma or `and` joins only when `squash` ends its clause or the list goes on
     (`Never use merge commits, squash all PRs` and `Avoid merge commits and squash everything` permit squash; `Avoid rebase and squash`
     and `Never use rebase, squash or force` prohibit it). A new subject (`we do not merge-commit, we squash merge`) is a new clause."""
     for match in pattern.finditer(window):
@@ -85,7 +86,7 @@ def negation_carries(window, pattern, after, near):
         join = tail[others[-1].end():]
         if LIST_JOIN.match(join):
             return True
-        if SOFT_JOIN.match(join) and not OBJECT_AFTER.match(after):
+        if SOFT_JOIN.match(join) and LIST_END.match(after):
             return True
     return False
 
