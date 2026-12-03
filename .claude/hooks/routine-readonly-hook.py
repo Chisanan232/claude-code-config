@@ -877,23 +877,40 @@ LINK_MAKERS = re.compile(r"(?<![\w./-])(ln|mv|rsync|ditto|install)\b|\bos\.(syml
 SCRATCH_PKILL = re.compile(r"(?<![\w./-])pkill[ \t]+-f[ \t]+(/[A-Za-z0-9._/@+=,-]+)[ \t]*(?=;|&&|\|\||\n|$)")
 
 
-def neutralize_safe_parts(src, cwd):
-    """Rewrite parts that the Python-execution and scratchpad policies already authorize to an inert unknown command (the hook falls through to the normal decision, it never allows them), so the coarse keyword scan cannot ask about them.
-    1. The body of a quoted-delimiter heredoc fed to python: code the owner authorized Python to run (python-exec-policy v1). Its words are not scanned
-       unless the body itself shells out (os.system, subprocess, ...) AND mentions a dangerous operation.
-    2. `rm -rf` of operands that all sit strictly inside a temp root (rm_only_in_scratch: no symlink, no `..`, no glob), a variable allowed only when
-       assigned a literal path at the start of the same command.
-    3. The body of `cat > file <<'X'`: text being written, not executed (a later run of that file is judged as its own command).
-    4. `pkill -f /absolute/path/inside/a/temp/root`: a precise target, never a bare process name.
-    Everything else keeps the original ask. Never raises."""
+OPENER_TAIL = re.compile(r"^[ \t]*(2>&1)?[ \t]*(\|[ \t]*(head|tail|wc|cat|grep|cut|sort|uniq)\b[^;&|`$()<>\n]*)?[ \t]*$")
+OWN_PKILL_PATH = re.compile(r"/private/tmp/claude-\d+/[A-Za-z0-9_-]+/(?P<sid>[A-Za-z0-9-]+)/scratchpad/[A-Za-z0-9_/-]+(\.[A-Za-z0-9]+)?")
+
+
+def _top_level_start(src, pos):
+    """True when `pos` starts a command of its own: line start or right after && ; | and not inside a quote, backtick or substitution."""
+    prefix = src[:pos]
+    line = prefix.rsplit("\n", 1)[-1]
+    if prefix.count("'") % 2 or prefix.count('"') % 2 or "`" in prefix or "$(" in prefix or "<(" in prefix or ">(" in prefix:
+        return False
+    return bool(re.fullmatch(r"[ \t]*((cd[ \t]+\S+[ \t]*)?(&&|;|\|\|)[ \t]*)*", line)) or not line.strip()
+
+
+def neutralize_safe_parts(src, cwd, sid=""):
+    """Rewrite parts that the Python-execution and scratchpad policies already authorize to an inert unknown command (the hook falls through to the
+    normal decision, it never allows them), so the coarse keyword scan cannot ask about them. Conservative on purpose: any doubt keeps the original text.
+    1. The body of a quoted-delimiter heredoc fed to python (python-exec-policy v1), only when EVERY `<<` in the command is such a heredoc (no nested
+       heredoc, here-string or other consumer), it starts a command of its own, and the rest of its opener line is at most a read-only filter. A body that
+       shells out (os.system, subprocess, ...) AND names a dangerous operation keeps the ask.
+    2. The body of `cat > file <<'X'` under the same conditions: text being written, not executed.
+    3. `rm -rf` whose operands are all ABSOLUTE paths strictly inside a temp root (rm_only_in_scratch: no link, no `..`, no glob), when that rm is the FIRST
+       command, so nothing earlier in the command can plant a link or move a directory; a variable only when assigned once, literally, at the start.
+    4. `pkill -f /private/tmp/claude-UID/PROJECT/<this session>/scratchpad/PATH`: a precise target in this session's own scratchpad."""
     try:
-        def _py(m):
-            body = m.group(5)
-            if PY_EXEC.search(body) and COARSE_DANGER.search(body):
-                return m.group(0)
-            return m.group(1) + " <<'%s'%s\npass\n%s" % (m.group(3), m.group(4), m.group(3))
-        out = PY_HEREDOC.sub(_py, src)
-        out = DATA_HEREDOC.sub(lambda m: m.group(1) + " <<'%s'\ndata\n%s" % (m.group(3), m.group(3)), out)  # `cat > file <<'X'` writes text; the words in it run nothing
+        matches = [m for m in PY_HEREDOC.finditer(src)] + [m for m in DATA_HEREDOC.finditer(src)]
+        out = src
+        if matches and src.count("<<") == len(matches) and all(_top_level_start(src, m.start()) for m in matches):
+            def _py(m):
+                body = m.group(5)
+                if not OPENER_TAIL.match(m.group(4)) or (PY_EXEC.search(body) and COARSE_DANGER.search(body)):
+                    return m.group(0)
+                return m.group(1) + " <<'%s'%s\npass\n%s" % (m.group(3), m.group(4), m.group(3))
+            out = PY_HEREDOC.sub(_py, out)
+            out = DATA_HEREDOC.sub(lambda m: m.group(1) + " <<'%s'\ndata\n%s" % (m.group(3), m.group(3)), out)
         env, rest = {}, out
         while True:
             m = LEADING_ASSIGN.match(rest)
@@ -901,22 +918,31 @@ def neutralize_safe_parts(src, cwd):
                 break
             env[m.group(1)] = m.group(2)
             rest = rest[m.end():]
-
-        def _rm(m):
-            ops = []
-            for o in m.group(2).split():
-                v = re.fullmatch(r"\$(\w+)|\$\{(\w+)\}", o)
-                if v:
-                    o = env.get(v.group(1) or v.group(2), o)
-                ops.append(o)
-            if not re.search(r"[rRf]", m.group(1)) or not rm_only_in_scratch(["-r"] + ops, cwd):
-                return m.group(0)
-            return "policy-neutralized"  # an unknown command: the hook neither allows nor asks, the normal decision applies
-        if not LINK_MAKERS.search(out):  # a link or move made earlier in the same command could redirect the delete after the symlink check above
-            out = SCRATCH_RM.sub(_rm, out)
+        first = SCRATCH_RM.search(rest.lstrip())
+        if first and rest.lstrip().startswith(first.group(0)[:2]) and not LINK_MAKERS.search(out):
+            def _rm(m):
+                ops = []
+                for o in m.group(2).split():
+                    v = re.fullmatch(r"\$(\w+)|\$\{(\w+)\}", o)
+                    if v:
+                        name = v.group(1) or v.group(2)
+                        if name not in env or len(re.findall(r"(?<![\w$])" + name + r"=", src)) != 1 or re.search(r"\b(for|read|export|declare|typeset|local|unset|eval|printf -v)\b[^\n;&|]*\b" + name + r"\b", src):
+                            return m.group(0)
+                        o = env[name]
+                    ops.append(o)
+                if not re.search(r"[rRf]", m.group(1)) or not all(o.startswith("/") for o in ops) or not rm_only_in_scratch(["-r"] + ops, cwd):
+                    return m.group(0)
+                return "policy-neutralized"
+            head = rest.lstrip()
+            lead = out[:len(out) - len(head)]
+            out = lead + SCRATCH_RM.sub(lambda m: _rm(m) if m.start() == 0 else m.group(0), head)
 
         def _pk(m):
-            return "policy-neutralized" if rm_only_in_scratch(["-r", m.group(1)], cwd) else m.group(0)
+            pat = m.group(1)
+            om = OWN_PKILL_PATH.fullmatch(pat)
+            if om and sid and om.group("sid") == sid and ".." not in pat and rm_only_in_scratch(["-r", pat], cwd):
+                return "policy-neutralized"
+            return m.group(0)
         return SCRATCH_PKILL.sub(_pk, out)
     except Exception:  # noqa: BLE001 - a rewrite failure must keep the original, stricter text
         return src
@@ -1118,7 +1144,7 @@ def decide(event):
         cmd = tin.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             return None, "no-command"
-        return classify_command(neutralize_safe_parts(cmd, cwd), cwd)
+        return classify_command(neutralize_safe_parts(cmd, cwd, str(event.get("session_id") or "")), cwd)
     if tool in ("Agent", "Task"):
         return classify_agent(tin)
     if tool == "Read":
