@@ -277,6 +277,29 @@ class FalseAsks(unittest.TestCase):
                   "rm -rf %s/*  && mkdir y" % self.SCR, "S=/Users/bryant/x; rm -rf $S && mkdir y", "ln -s ~ /tmp/zz; rm -rf /tmp/zz/sub && mkdir y"):
             self.assertEqual(self.d(c), "ask", c)
 
+    def test_bypass_attempts_found_in_review_still_ask(self):
+        S = self.SCR
+        for c in ("bash <<'A'\npython3 - <<'EOF'\nA\nrm -rf /Users/x/y\nEOF",                       # nested heredoc: the python opener sits inside another consumer's body
+                  "python3 - <<'EOF'\nprint(1)\nEOF\nbash <<'B'\nrm -rf /Users/x/y\nB",           # second heredoc is not a python one
+                  "python3 - <<'EOF' | bash\nprint(1)\nEOF\nrm -rf /Users/x/y",                   # pipe to a shell from the opener line
+                  "python3 - <<'EOF'; rm -rf /Users/x/y\nprint(1)\nEOF",                             # command after the opener
+                  "bash -c \"python3 - <<'EOF'\nrm -rf /Users/x/y\nEOF\"",                          # inside a quoted string a shell runs
+                  "python3 <<<'x'; rm -rf /Users/x/y",                                                # here-string
+                  "S=/tmp/a; for S in /Users/x/y; do rm -rf $S; done && mkdir z",                    # loop variable rebinding
+                  "S=/tmp/a; S=/Users/x/y; rm -rf $S && mkdir z",                                    # reassigned
+                  "S=/tmp/a; read S; rm -rf $S && mkdir z",
+                  "rm -rf relative/dir && mkdir z",                                                  # relative operand
+                  "cd /Users/x && rm -rf /tmp/a /Users/x/y && mkdir z",                              # extra operand outside temp
+                  "mkdir /tmp/a && rm -rf /tmp/a/b",                                                 # rm is not the first command
+                  "tar xf x.tar -C /tmp/a; rm -rf /tmp/a/link/sub",
+                  "pkill -f %s/x; pkill -f mutate.py" % S,                                           # second pkill is broad
+                  "pkill -f /tmp/a",                                                                 # not this session's scratchpad
+                  "pkill -f %s/.*" % S, "pkill -f %s/a+b" % S):                                      # regex metacharacters
+            self.assertEqual(self.d(c), "ask", c)
+
+    def test_pkill_of_another_sessions_scratchpad_asks(self):
+        self.assertEqual(self.d("pkill -f %s/mutate.py" % self.SCR, sid="OTHERSESS1"), "ask")
+
     def test_pkill_needs_a_precise_temp_path(self):
         self.assertIs(self.d("pkill -f %s/mutate.py; echo ok" % self.SCR), False)
         self.assertEqual(self.d("pkill -f mutate.py"), "ask")
