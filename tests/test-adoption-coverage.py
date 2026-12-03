@@ -111,7 +111,11 @@ class ClassifyTests(unittest.TestCase):
                      "Merge strategy: squash all PRs (no merge commits).",
                      "Squash all PRs, never merge commits", "Squash all PRs, rebase and merge commits are disabled", "Squash all PRs, merge commits are disabled",
                      "Squash merge only, rebase disabled", "Squash merge, avoid rebase",
-                     "Use squash (never rebase) for all PRs", "| Merge | **Squash** for feature PRs"):
+                     "Use squash (never rebase) for all PRs", "| Merge | **Squash** for feature PRs",
+                     # SPE-138 silent misses: the negation is aimed at another merge term
+                     "Never use merge commits, squash all PRs", "Avoid merge commits and squash everything",
+                     "We do not merge-commit, we squash merge", "Use squash instead of merge commits",
+                     "Squash merge instead of rebase"):
             self.assertTrue(ac.permits_squash(text), text)
         for text in ("Use merge commits instead of squash.", "Rather than squash, merge.", "Don\u2019t squash.",
                      "Never squash or rebase.", "Squash merge is disabled.",
@@ -119,7 +123,11 @@ class ClassifyTests(unittest.TestCase):
                      "Squash, rebase and merge commits are disabled", "squash (the old way) is disabled",
                      "squash merging, which is forbidden here", "squash (disabled)", "Squash merge, prohibited",
                      "Squash merges (the default) are disabled", "Squash, however, is disabled",
-                     "Squash merge is disabled on purpose. The atomic history is the audit trail; squashing destroys it."):
+                     "Squash merge is disabled on purpose. The atomic history is the audit trail; squashing destroys it.",
+                     # SPE-138 false alarms: negations that were not recognised
+                     "Squash is turned off", "We cannot squash", "Squash is banned", "Squash is off", "Squash merging is unsupported",
+                     "Squash merges are rejected", "Squash merge is blocked", "Squash is restricted", "Squash isn't allowed",
+                     "Squash isn\u2019t allowed", "Squash merges aren't allowed here", "We can't squash"):
             self.assertFalse(ac.permits_squash(text), text)
 
     def test_missing_checkout_and_missing_files(self):
