@@ -12,7 +12,7 @@ the skill source is never copied here.
 | Check (offline) | `scripts/profile-install.sh --vtd check` exits 1 on drift |
 | Hosts | Claude Code `~/.claude/skills/`, Codex `~/.agents/skills/` |
 
-`install` clones the pinned tag, refuses to continue unless it resolves to the pinned
+`install` clones the pinned tag and verifies it by full commit before anything runs; it refuses to continue unless it resolves to the pinned
 commit and `VERSION`, then runs the skill's own installer (ownership marker, atomic
 upgrade, `rollback`). It needs read access to the private repository through the
 machine's normal git credentials (for example `gh auth setup-git`).

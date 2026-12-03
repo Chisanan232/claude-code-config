@@ -45,7 +45,7 @@ class VtdSkill(unittest.TestCase):
 
     def write_pin(self, rev):
         (self.repo / "codex/vtd-skill.json").write_text(json.dumps(
-            {"repository": "unused", "tag": "v0.1.0", "revision": rev, "version": "0.1.0"}))
+            {"repository": "https://example.invalid/x.git", "tag": "v0.1.0", "revision": rev, "version": "0.1.0"}))
 
     def run_tool(self, action):
         return subprocess.run([sys.executable, str(TOOL), action, "--repo-root", str(self.repo), "--home", str(self.home),
@@ -65,6 +65,12 @@ class VtdSkill(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertIn("pinned revision", done.stderr)
         self.assertFalse((self.home / ".claude").exists())
+
+    def test_rejects_dash_repository(self):
+        done = subprocess.run([sys.executable, str(TOOL), "install", "--repo-root", str(self.repo), "--home", str(self.home),
+                               "--repository=--upload-pack=x"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("dash", done.stderr)
 
     def test_rejects_short_revision(self):
         self.write_pin("abc123")
