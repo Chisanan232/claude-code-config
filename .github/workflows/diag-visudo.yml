@@ -1,0 +1,42 @@
+name: diag-visudo (throwaway, never merged)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/diag-visudo.yml'
+permissions:
+  contents: read
+jobs:
+  diag:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Environment facts
+        run: |
+          grep -E '^(PRETTY_NAME|VERSION_ID)=' /etc/os-release
+          ls -l /usr/sbin/visudo || true
+          readlink -f /usr/sbin/visudo || true
+          visudo --version || true
+          dpkg -l 2>/dev/null | grep -Ei ' sudo(-rs)? ' || true
+      - name: Render the drop-in and ask visudo
+        run: |
+          python3 - <<'PY'
+          import importlib.util, os, subprocess, tempfile
+          spec = importlib.util.spec_from_file_location("inst", "scripts/qa-hop-install.py")
+          inst = importlib.util.module_from_spec(spec); spec.loader.exec_module(inst)
+          text = inst.render_sudoers(os.environ.get("USER", "runner"), "qauser", 599, "/Users/qauser", "a" * 64)
+          print("----- rendered text -----"); print(text); print("----- end -----")
+          d = tempfile.mkdtemp(); p = os.path.join(d, "rendered")
+          open(p, "w").write(text); os.chmod(p, 0o440)
+          r = subprocess.run(["/usr/sbin/visudo", "-c", "-f", p], capture_output=True, text=True)
+          print("visudo rc=%d\nSTDOUT:%s\nSTDERR:%s" % (r.returncode, r.stdout, r.stderr))
+          PY
+      - name: Run the real test verbosely
+        continue-on-error: true
+        run: python3 tests/test-qa-hop-install.py -v 2>&1 | tail -40
