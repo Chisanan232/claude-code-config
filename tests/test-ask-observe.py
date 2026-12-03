@@ -37,6 +37,19 @@ class Observe(unittest.TestCase):
     def rows(self):
         return ao.read(ao.observe_dir())
 
+    def test_command_key_ignores_description_and_hides_command(self):
+        a = ao.sanitize({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": CMD["command"], "description": "one"}}, "t")
+        b = ao.sanitize({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": CMD["command"], "description": "two"}}, "t")
+        c = ao.sanitize({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": CMD["command"] + " x"}}, "t")
+        self.assertEqual(a["command_key"], b["command_key"])
+        self.assertNotEqual(a["key"], b["key"])  # full-input key still differs
+        self.assertNotEqual(a["command_key"], c["command_key"])
+        self.assertNotIn(CMD["command"], json.dumps({k: v for k, v in a.items() if k != "preview"}))
+        self.assertRegex(a["command_key"], r"^[0-9a-f]{16}$")
+        lone = ao.sanitize({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "echo \ud800"}}, "t")
+        self.assertRegex(lone["command_key"], r"^[0-9a-f]{16}$")  # a lone surrogate must not drop the event
+        self.assertNotIn("command_key", ao.sanitize({"hook_event_name": "PermissionRequest", "tool_name": "Read", "tool_input": {"file_path": "/x"}}, "t"))
+
     def test_hook_prints_nothing_and_exits_zero_so_it_cannot_decide(self):
         for event in ('PermissionRequest', 'PostToolUse', 'PostToolUseFailure'):
             self.assertEqual(self.hook(event), (0, ''))
