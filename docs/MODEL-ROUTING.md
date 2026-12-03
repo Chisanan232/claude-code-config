@@ -53,6 +53,10 @@ Plugin alias agents on Claude Code 2.1.328 (verified 2026-11-20, docs only, noth
 
 A Haiku worker is pinned by explicit model id (the `haiku` alias resolved to Haiku 4.5 on Claude Code 2.1.287 to 2.1.292 and to Haiku 5.5 on 2.1.306), has the narrowest tools its task needs, never spawns agents, and never merges, publishes, closes tickets, touches credentials or certifies its own work. Sonnet main reviews the result and owns integration, the PR and Jira. The worker stops and returns the observed result, evidence and open decision when requirements are ambiguous, a public contract or schema must change, security or privacy appears, root cause stays unknown, scope grows, a test contradicts the intended behavior, or two targeted repairs fail. There is no retry loop.
 
+### Usage control for Haiku workers (SPE-126)
+
+A Haiku worker is admitted only when the plan has headroom, and when headroom is unknown the task stays on the Sonnet baseline (fail closed). This document does not create a separate Haiku dollar budget and does not infer one from subscription usage: the client's dollar figures are list-price estimates, and any shared-pool or Libra accounting that exists remains authoritative and is not duplicated here. Attempts are capped by the stops above (two targeted repairs, no retry loop), a worker never spawns agents, and a worker run that exhausts its own limits returns what it observed instead of retrying. The Fable consult budget ($40 per Asia/Taipei month, shared) in the tier table is a separate mechanism and does not cover Haiku.
+
 ## What was measured
 
 Sources: the pilot figures are in [ROUTING-EVAL.md](ROUTING-EVAL.md#pilot-result-2026-10-24); the start-up and context figures are recorded in Jira (SPE-123 comment 28888 with correction 28890, SPE-127 comment 28923) from session transcripts and live `claude -p` probes on Claude Code 2.1.306, not from a committed script.
