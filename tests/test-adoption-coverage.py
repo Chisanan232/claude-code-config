@@ -127,7 +127,13 @@ class ClassifyTests(unittest.TestCase):
                      # SPE-138 false alarms: negations that were not recognised
                      "Squash is turned off", "We cannot squash", "Squash is banned", "Squash is off", "Squash merging is unsupported",
                      "Squash merges are rejected", "Squash merge is blocked", "Squash is restricted", "Squash isn't allowed",
-                     "Squash isn\u2019t allowed", "Squash merges aren't allowed here", "We can't squash"):
+                     "Squash isn\u2019t allowed", "Squash merges aren't allowed here", "We can't squash",
+                     # coordinated prohibitions found in review of the first version of this fix
+                     "Never use merge commits or squash", "Never rebase or squash merge", "Don't rebase or squash", "Avoid rebase and squash",
+                     "Never use rebase, squash or force", "Not merge commits or squash", "Prohibit merge commits and squash",
+                     "Do not rebase/squash", "Do not use merge commits, rebase or squash",
+                     "Never squash; use merge commits", "Merge commits only, never squash", "No rebase, no squash merge",
+                     "Do not use squash or merge commits"):
             self.assertFalse(ac.permits_squash(text), text)
 
     def test_missing_checkout_and_missing_files(self):
