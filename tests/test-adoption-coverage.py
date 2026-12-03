@@ -115,7 +115,10 @@ class ClassifyTests(unittest.TestCase):
                      # SPE-138 silent misses: the negation is aimed at another merge term
                      "Never use merge commits, squash all PRs", "Avoid merge commits and squash everything",
                      "We do not merge-commit, we squash merge", "Use squash instead of merge commits",
-                     "Squash merge instead of rebase"):
+                     "Squash merge instead of rebase",
+                     # review round 2: squash takes its own predicate after the comma
+                     "Don't rebase, squash feature PRs", "Never use merge commits, use squash",
+                     "Never use merge commits, squash is the default", "Never rebase, squash only"):
             self.assertTrue(ac.permits_squash(text), text)
         for text in ("Use merge commits instead of squash.", "Rather than squash, merge.", "Don\u2019t squash.",
                      "Never squash or rebase.", "Squash merge is disabled.",
