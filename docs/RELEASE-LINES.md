@@ -411,6 +411,24 @@ envelopes, fake-gh call log, shim argv log, summary) and `WORKDIR/result.json` (
 that reason; the result is never inferred from the host's reply when a tool record exists. Results are findings about those two hosts at the versions run, not a
 guarantee for others. The harness plays only the owner's steps (GO record, `publish_digest` pin) that the skill forbids agents to perform.
 
+## Product audits (read-only; adoption stays an owner step)
+
+An audit classifies how a product repository releases today and what registering it would change. It never registers a line by itself.
+
+### horonomy/libra-governor (audited 2026-11-24, SPE-181; GitHub Actions not consulted)
+
+Verified from PR and tag history:
+
+- Trunk-based on `main`: 349 of 352 PRs (#1-#352) target `main`. Exceptions are #170/#171 (base `release/v0.0.3`, merged 2026-10-19/20) and #128 (stacked on a feature head). `v0.0.X/HORO-n/...` branches are labels on feature heads, not integration lines; there are no promotion PRs and no per-major integration branches.
+- Publication base is `main`. Tags v0.0.1 (e0ec348), v0.0.2 (ac16e3a), v0.0.4 (313d26a0, merge of #259), v0.0.5 (8353989a, merge of #350) and mvp-1.0/2.0/3.0 are all ancestors of `main`. There are no rc tags and no v0.0.3 tag; the predecessor chain is v0.0.1 -> v0.0.2 -> (v0.0.3 skipped) -> v0.0.4 -> v0.0.5.
+- `release/v0.0.3` is a dead maintenance branch (head ace3cbb, 14 ahead and 1525 behind `main`; `docs/release-candidate-v0.0.4.md:77` records that it never shipped). The merge gate refuses a base with a `release` segment.
+- Tag types are inconsistent (annotated v0.0.1, v0.0.2, mvp-*; lightweight v0.0.4, v0.0.5). All GitHub releases are Pre-release. `release.yml` is triggered by tag push or dispatch and `scripts/check-release-tag.sh` enforces tag == `v<Cargo version>`.
+- Gaps in that repository: `CONTRIBUTING.md` only says "branch from main" (no lines, tags or promotion); only v0.0.4 has release packets; `ci.yml` still triggers on `release/**`.
+
+Proposed adoption (owner-installed, NOT applied): register one line with `integration_branch` = `publication_base` = `main`, `tag_format` `v{version}`, milestone tags go-required and channel `github-release`; leave `release/v0.0.3` unregistered as legacy; import through `audit observe` then `audit import`. Libra has no registry entry today (UNREGISTERED).
+
+Not verified, and owner decisions before adoption: (a) whether `release-line.py build/publish` or the existing tag-push `release.yml` is authoritative, since both would publish; (b) tool behavior for promote and final-tag when `integration_branch` equals `publication_base` needs a dry run first; (c) per-version GO records under `~/.config` were not inspected.
+
 ## Planned (not implemented)
 
 Nothing further is planned under SPE-180.
