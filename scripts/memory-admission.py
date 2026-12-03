@@ -556,7 +556,7 @@ def decide(weight, m, state, now):
     if type(st["ok_streak"]) is not int or not 0 <= st["ok_streak"] < EXIT_SAMPLES:
         st["ok_streak"] = 0   # a hand-edited streak can never skip the hysteresis
     lo = st["last_ok"]
-    if not isinstance(lo, (int, float)) or isinstance(lo, bool) or not math.isfinite(lo) or lo > now:
+    if not isinstance(lo, (int, float)) or isinstance(lo, bool) or not _clock_value(lo) or lo > now:
         st["last_ok"], st["ok_streak"] = 0.0, 0   # clock stepped back or tampered: restart the recovery count
     reasons, unknown = refusal_reasons(weight, m)
     warnings = []
@@ -642,7 +642,7 @@ def load_state(path):
               and isinstance(d.get("last_ok"), (int, float)) and not isinstance(d.get("last_ok"), bool) and math.isfinite(d["last_ok"])
               and isinstance(d.get("levels", []), list) and len(d.get("levels", [])) <= 8
               and all(type(x) is int and x in VALID_LEVELS for x in d.get("levels", [])))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, OverflowError):  # OverflowError: a JSON integer too large for float() in math.isfinite
         ok = False
     if not ok:
         return latched, "state corrupt: treated as latched"
