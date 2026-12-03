@@ -1334,12 +1334,12 @@ class _Cli:
 
 
 class LedgerValidation(_Cli, Env):
-    def seeded_entry(self, **over):
+    def seeded_entry(self, at=T0, **over):
         entry = {"rid": "x1", "blocker_id": "b" * 16, "session": "s", "reserved_usd": 4.0, "state": "SETTLED", "charged_usd": 1.0, "basis": "x",
-                 "reserved_at": fe.iso(T0), "settled_at": fe.iso(T0)}
+                 "reserved_at": fe.iso(at), "settled_at": fe.iso(at)}
         entry.update(over)
         os.makedirs(self.ledger, mode=0o700, exist_ok=True)
-        Path(self.ledger, fe.month_key(T0) + ".json").write_text(json.dumps({"month": fe.month_key(T0), "entries": [entry]}))
+        Path(self.ledger, fe.month_key(at) + ".json").write_text(json.dumps({"month": fe.month_key(at), "entries": [entry]}))
 
     def test_nan_negative_infinite_boolean_and_malformed_entries_refuse_and_never_call(self):
         bad = ({"charged_usd": float("nan")}, {"charged_usd": -1000}, {"charged_usd": float("inf")}, {"reserved_usd": float("nan")},
@@ -1358,7 +1358,8 @@ class LedgerValidation(_Cli, Env):
                     fe.month_budget(fe.load_authorization()[0], T0)
 
     def test_report_through_the_cli_survives_a_corrupt_ledger(self):
-        self.seeded_entry(charged_usd=float("nan"))
+        # The CLI reads the ledger of the real current month, so seed that month, not the fixed T0 month.
+        self.seeded_entry(at=datetime.now(timezone.utc), charged_usd=float("nan"))
         self.assertEqual(self.cli("report")["month_budget"], {"error": "ledger_unreadable"})
 
 
@@ -2046,7 +2047,7 @@ class WorkflowCases(WorkflowBase):
             failure = self.cli("consult", "--id", self.ready_cli(), "--execute", "--cwd", self.repo, rc=2)
             self.assertIn("breaker opened", failure["error"])
             self.assertIn("sonnet + opus-architect", failure["fallback"])
-            self.assertEqual(self.month()["entries"][0]["charged_usd"], charged)
+            self.assertEqual(self.month(datetime.now(timezone.utc))["entries"][0]["charged_usd"], charged)  # the CLI runs on the real clock
             self.assertTrue(fe.breaker(self.dir)["open"])
 
     def test_failed_consult_stops_all_escalation_without_repeat_calls(self):
