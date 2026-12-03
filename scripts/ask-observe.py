@@ -80,6 +80,12 @@ def input_key(tool_input, directory=None):
     return hmac.new(key, blob, hashlib.sha256).hexdigest()[:16]
 
 
+def command_key(command, directory=None):
+    """Keyed hash of the shell command text only (not description or other fields), so identical commands repeat
+    the same value across sessions on this install without storing the command. Same per-install key as input_key."""
+    return hmac.new(_key_secret(directory or observe_dir()), str(command).encode(), hashlib.sha256).hexdigest()[:16]
+
+
 def preview(tool_input):
     """Only an allowlisted program name for a command, never its arguments, and nothing else from the command line."""
     if isinstance(tool_input, dict) and tool_input.get("command"):
@@ -143,7 +149,8 @@ def sanitize(payload, at):
             "tool_use_id": str(payload.get("tool_use_id") or "")[:80] or None,  # PermissionRequest carries none; never invented
             "notification_type": str(payload.get("notification_type") or "")[:40] or None,
             "mode": payload.get("permission_mode") if payload.get("permission_mode") in MODES else None,
-            **(categorize(tool_input["command"]) if isinstance(tool_input, dict) and tool_input.get("command") else {})}
+            **({**categorize(tool_input["command"]), "command_key": command_key(tool_input["command"])}
+               if isinstance(tool_input, dict) and tool_input.get("command") else {})}
 
 
 def append(directory, record):
