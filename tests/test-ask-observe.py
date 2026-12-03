@@ -86,6 +86,48 @@ class Observe(unittest.TestCase):
         self.assertEqual(self.rows()[2]['preview'], 'other')  # a token-shaped first word is never stored
 
 
+class Categorize(Observe):
+    def cat(self, command):
+        return ao.categorize(command)
+
+    def test_operation_categories_without_arguments(self):
+        cases = {
+            "python3 - <<'EOF'\nprint(1)\nEOF": ("python", ["compound", "heredoc"]),
+            "rtk python3 mod.py": ("python", []),
+            "uv run python -c 'print(1)'": ("python", []),
+            "git commit -m 'secret token sk-123'": ("git:commit", []),
+            "cd /x && git status": ("git:status", ["compound"]),
+            "git -C /scratch worktree prune --dry-run": ("git:worktree:prune", []),
+            "rtk git worktree remove /x": ("git:worktree:remove", []),
+            "rtk proxy cargo test": ("rtk:proxy", []),
+            "gh pr merge 5 --repo a/b": ("gh:pr:merge", []),
+            "echo hi | cat": ("echo", ["pipe"]),
+            "FOO=bar ./weird-tool --x": ("other", []),
+            "ls > out.txt": ("ls", ["redirect"]),
+            "ls > /dev/null": ("ls", []),
+        }
+        for command, (cat, shape) in cases.items():
+            got = self.cat(command)
+            self.assertEqual((got["category"], got["shape"]), (cat, shape), command)
+
+    def test_record_carries_category_and_mode_but_no_argument_text(self):
+        self.hook('PermissionRequest', {'command': "git commit -m 'token sk-SECRET-123 /Users/me/private'"}, permission_mode='auto')
+        blob = json.dumps(self.rows())
+        self.assertNotIn('SECRET', blob)
+        self.assertNotIn('/Users/me', blob)
+        row = self.rows()[0]
+        self.assertEqual((row['category'], row['mode'], row['rtk']), ('git:commit', 'auto', False))
+
+    def test_unknown_mode_is_dropped(self):
+        self.hook('PermissionRequest', CMD, permission_mode='anything-free-form')
+        self.assertIsNone(self.rows()[0]['mode'])
+
+    def test_report_exposes_category(self):
+        self.hook('PermissionRequest', {'command': 'rtk proxy cargo test'}, permission_mode='default')
+        entry = ao.report(self.rows(), ao.now())[0]
+        self.assertEqual((entry['category'], entry['mode']), ('rtk:proxy', 'default'))
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
