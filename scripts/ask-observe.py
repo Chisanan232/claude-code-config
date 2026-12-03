@@ -97,7 +97,7 @@ WORKTREE_ACTIONS = {"add", "remove", "prune", "move", "list", "lock", "unlock", 
 PY_PROGRAM = re.compile(r"^python[0-9.]*$")
 MODES = {"default", "acceptEdits", "auto", "plan", "bypassPermissions", "dontAsk"}
 SHAPE_MARKERS = (("compound", re.compile(r"&&|\|\||;|\n")), ("pipe", re.compile(r"(?<!\|)\|(?!\|)")), ("heredoc", re.compile(r"<<")),
-                 ("subst", re.compile(r"\$\(|`|<\(|>\(")), ("redirect", re.compile(r"(?<![<>&|])>{1,2}(?!&)(?!\s*/dev/null)")))
+                 ("subst", re.compile(r"\$\(|`|<\(|>\(")), ("redirect", re.compile(r"(?<![<>|])&?>{1,2}(?!&)(?!\s*/dev/null)")))
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
@@ -106,8 +106,11 @@ def categorize(command):
     No argument, path, URL or value is ever returned, so it cannot carry a secret or private data."""
     words = str(command).split()
     shape = [name for name, rx in SHAPE_MARKERS if rx.search(str(command))]
-    while words and (ENV_ASSIGN.match(words[0]) or (words[0] == "cd" and len(words) > 2 and words[2] == "&&")):
-        words = words[3:] if words[0] == "cd" else words[1:]
+    words = words[:64]  # categorize only the head of the command: bounds the work for a pathological or huge input
+    i = 0
+    while i < len(words) and i < 32 and (ENV_ASSIGN.match(words[i]) or (words[i] == "cd" and len(words) > i + 2 and words[i + 2] == "&&")):
+        i += 3 if words[i] == "cd" else 1
+    words = words[i:]
     rtk = bool(words) and os.path.basename(words[0]) == "rtk"
     if rtk:
         words = words[1:]
