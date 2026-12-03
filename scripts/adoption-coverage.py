@@ -30,15 +30,18 @@ LEGACY_FORMAT = re.compile(r'<emoji>\s*<?scope>?\s*:|(?:✨|🐛|♻️|✅|📝
 SQUASH = re.compile(r'squash', re.IGNORECASE)
 # Strong negations attach to squash anywhere in the same sentence; weak ones ("no", "not") only when they sit right
 # next to it, because `squash all PRs (no merge commits)` and `squash, not rebase` negate something else.
-STRONG_NEGATION = re.compile(r"\b(?:never|disabled|forbidden|prohibit\w*|destroy\w*|avoid|instead of|rather than)\b",
+STRONG_NEGATION = re.compile(r"\b(?:never|disabled|forbidden|prohibit\w*|destroy\w*|avoid|instead of|rather than|turned off|(?:is|are)\s+off|"
+                             r"can(?:not|['\u2019]t)|banned|unsupported|rejected|blocked|restricted|(?:isn|aren)['\u2019]t(?:\s+\w+)?\s+allowed)\b",
                              re.IGNORECASE)
+# `instead of` / `rather than` negate what FOLLOWS them: `Use squash instead of merge commits` permits squash.
+CONTRAST = re.compile(r"\b(?:instead of|rather than)\b", re.IGNORECASE)
 WEAK_NEGATION = re.compile(r"\b(?:no|not|don['\u2019]t|without)\b", re.IGNORECASE)
 # Three-part branch form: the ticket is followed directly by the summary, with no <type> segment.
 BRANCH_THREE_PART = re.compile(r'<ticket(?:-?id|-?number)?>/<(?:short|summary)', re.IGNORECASE)
 MAX_BYTES = 1 << 20
 
 
-OTHER_TERM = re.compile(r"\b(?:rebase\w*|merge commits?|force|fast-forward)\b", re.IGNORECASE)
+OTHER_TERM = re.compile(r"\b(?:rebase\w*|merge[- ]commits?|force|fast-forward)\b", re.IGNORECASE)
 NEGATION_WORD = r"(?:never|disabled|forbidden|prohibit\w*|destroy\w*|avoid|no|not|don['\u2019]t|without)"
 SAME_SUBJECT = re.compile(r"^(?:it|this|they|squash\w*|" + NEGATION_WORD + r")\b", re.IGNORECASE)
 
@@ -61,6 +64,33 @@ def attached_after(after):
     return (head + " " + tail)[:80]
 
 
+# `squash` ends its clause or continues the coordinated list (`... or squash`, `squash merges or force`); anything else after it is its own predicate.
+LIST_END = re.compile(r"\s*(?:merg\w*\s*)?(?:$|[,/)]|(?:or|and|nor)\b)", re.IGNORECASE)
+LIST_JOIN = re.compile(r"^[\s,]*(?:or|nor|/)[\s,]*(?:use\s+)?$", re.IGNORECASE)
+SOFT_JOIN = re.compile(r"^[\s,]*(?:and)?[\s,]*$", re.IGNORECASE)
+
+
+def negation_carries(window, pattern, after, near):
+    """True when a `pattern` negation inside `window` (the text before `squash`) is aimed at `squash`. Without a merge-commit or rebase
+    term between them it is. With one between, it is aimed at that term unless `squash` joins the same coordinated list:
+    `or`/`nor`/`/` always joins (`Never rebase or squash`), a bare comma or `and` joins only when `squash` ends its clause or the list goes on
+    (`Never use merge commits, squash all PRs` and `Avoid merge commits and squash everything` permit squash; `Avoid rebase and squash`
+    and `Never use rebase, squash or force` prohibit it). A new subject (`we do not merge-commit, we squash merge`) is a new clause."""
+    for match in pattern.finditer(window):
+        tail = window[match.end():]
+        others = list(OTHER_TERM.finditer(tail))
+        if not others:
+            if len(tail) <= near:
+                return True
+            continue
+        join = tail[others[-1].end():]
+        if LIST_JOIN.match(join):
+            return True
+        if SOFT_JOIN.match(join) and LIST_END.match(after):
+            return True
+    return False
+
+
 def permits_squash(clause):
     """Names squash with no negation attached to it. `never rebase. Squash all PRs`, `Squash merge, not rebase` and
     `squash all PRs (no merge commits)` still permit; `never squash`, `squash is disabled`, `Squash and rebase
@@ -69,8 +99,9 @@ def permits_squash(clause):
         before = re.split(r'[.!?]', clause[:hit.start()])[-1]
         after = re.split(r'[.!?]', clause[hit.end():])[0]
         near_after = re.split(r'[,(]', after)[0][:20]
-        if (STRONG_NEGATION.search(before[-40:]) or STRONG_NEGATION.search(attached_after(after))
-                or WEAK_NEGATION.search(before[-30:]) or WEAK_NEGATION.search(near_after)):
+        attached = CONTRAST.sub("", attached_after(after))
+        if (negation_carries(before[-70:], STRONG_NEGATION, after, 40) or STRONG_NEGATION.search(attached)
+                or negation_carries(before[-70:], WEAK_NEGATION, after, 30) or WEAK_NEGATION.search(near_after)):
             continue
         return True
     return False
