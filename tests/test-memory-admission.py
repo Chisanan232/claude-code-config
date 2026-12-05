@@ -1240,5 +1240,305 @@ class BudgetAccessors(unittest.TestCase):
         self.assertEqual(ma.decide("heavy", m, None, 1000.0), before)
 
 
+class AdaptiveAdmission(unittest.TestCase):
+    """Adaptive modes replaying the measured 16 GiB / 12-core host data (docs/RESOURCE-ADMISSION.md, Host calibration)."""
+    HOST = dict(cpus=12, swap={"total": 7 * GIB, "used": 6 * GIB, "free": 1 * GIB}, disk=112 * GIB)
+
+    def check(self, astate=None, now=1000.0, levels=((990.0, 1), (1000.0, 1)), critical=False, lane_cap=2, workloads=None, sched_lag_ms=None, **kw):
+        host = dict(self.HOST, **kw)
+        m = metrics(level=levels[-1][1] if levels else 1, **host)
+        m["sched_lag_ms"] = sched_lag_ms
+        m["lane_cap"] = lane_cap
+        if workloads is not None:
+            m["heavy_workloads"] = workloads
+        return ma.adaptive_decide(m, list(levels), astate, now, critical, host["cpus"])
+
+    def run_checks(self, specs, start=1000.0, step=10.0):
+        a, out = None, []
+        for i, spec in enumerate(specs):
+            now = start + i * step
+            spec = dict(spec)
+            lv = spec.pop("lv", (1, 1))
+            v, a = self.check(a, now=now, levels=((now - step / 2, lv[0]), (now, lv[1])), **spec)
+            out.append(v)
+        return out, a
+
+    def test_idle_level4_blips_admit(self):
+        # Stage 1 idle: L1 x20, L2 x7, L4 x2 as single samples that fell to L2 within seconds; swap I/O ~100 MiB/s, load/core 0.3.
+        idle = dict(io=101.0, load=3.6, compressor=0.07)
+        out, _ = self.run_checks([dict(idle, lv=lv) for lv in ((1, 1), (1, 4), (2, 1), (1, 1), (4, 2), (1, 1), (1, 1))])
+        self.assertTrue(all(v["admit"] for v in out), [v["reasons"] for v in out])
+        self.assertNotIn("critical", [v["mode"] for v in out])
+        self.assertTrue(all(v["concurrency_hint"] for v in out))
+
+    def test_sustained_level4_over_three_samples_refuses(self):
+        out, a = self.run_checks([dict(io=10.0, load=3.0, compressor=0.10, lv=(4, 4)), dict(io=10.0, load=3.0, compressor=0.10, lv=(4, 4))])
+        self.assertEqual([v["mode"] for v in out], ["high-pressure", "critical"])
+        self.assertFalse(out[1]["admit"])
+        self.assertIn("sustained", out[1]["reasons"][-1])
+        self.assertEqual(a["l4_count"], 4)
+        declared, _ = self.run_checks([dict(io=10.0, load=3.0, compressor=0.10, lv=(4, 4), critical=True)] * 2)
+        self.assertFalse(declared[1]["admit"], "a declared-critical task is not admitted in mode critical")
+
+    def test_level4_for_fifteen_seconds_is_sustained_whatever_the_cadence(self):
+        v, a = self.check(levels=((900.0, 4), (915.0, 4)), now=915.0, load=3.0)
+        self.assertEqual(v["mode"], "critical")
+        v, _ = self.check(levels=((900.0, 4), (914.0, 4)), now=914.0, load=3.0, critical=True)
+        self.assertEqual((v["mode"], v["admit"]), ("high-pressure", True))
+
+    def test_a_stale_level4_sighting_does_not_join_a_new_run(self):
+        _, a = self.check(levels=((100.0, 4),), now=100.0)
+        v, a = self.check(a, levels=((300.0, 4),), now=300.0)
+        self.assertEqual(a["l4_count"], 1)
+        v, a = self.check(a, levels=((310.0, 1),), now=310.0)
+        self.assertEqual(a["l4_count"], 0)
+
+    def test_load_135_on_12_cores_with_level4_refuses(self):
+        # Stage 2 default-workers run: load 135 on 12 cores, L4, compressor 405k->739k pages (4 KiB, 16 GiB host => ~18%).
+        v, _ = self.check(levels=((990.0, 2), (1000.0, 4)), load=135.0, compressor=0.18, io=300.0, critical=True)
+        self.assertEqual(v["mode"], "critical")
+        self.assertFalse(v["admit"])
+
+    def test_load_over_three_times_cores_with_pressure_2_is_the_early_guard(self):
+        v, _ = self.check(levels=((990.0, 2), (1000.0, 2)), load=40.0, critical=True)   # 3.3 per core
+        self.assertEqual(v["mode"], "critical")
+        self.assertFalse(v["admit"])
+        v, _ = self.check(levels=((990.0, 1), (1000.0, 1)), load=40.0)   # same load at level 1: the guard needs pressure >= 2
+        self.assertEqual(v["mode"], "constrained")
+        self.assertTrue(v["admit"])
+
+    def test_high_load_at_pressure_1_still_needs_a_declared_critical_task(self):
+        v, _ = self.check(load=60.0)
+        self.assertEqual(v["mode"], "high-pressure")
+        self.assertFalse(v["admit"])
+        self.assertTrue(any("declared critical" in r for r in v["reasons"]))
+
+    def test_swap_io_alone_never_refuses_and_selects_constrained_with_hints(self):
+        v, _ = self.check(io=100.0, load=3.0, compressor=0.07)
+        self.assertTrue(v["admit"], v["reasons"])
+        self.assertEqual(v["mode"], "constrained")
+        h = v["concurrency_hint"]
+        self.assertEqual((h["vitest_max_workers"], h["node_options"], h["nice"], h["taskpolicy"], h["pnpm_workspace_concurrency"], h["heavy_tasks_at_once"]),
+                         (4, "--max-old-space-size=2048", "nice -n 10", "taskpolicy -b", 1, 1))
+        self.assertTrue(h["never_default_workers"])
+        self.assertTrue(any("playwright" in x for x in h["exclusive"]))
+        self.assertEqual(self.check(io=2000.0, load=3.0)[0]["admit"], True)
+
+    def test_hint_workers_follow_cores_and_drop_in_high_pressure(self):
+        self.assertEqual(ma.concurrency_hint("constrained", 12)["vitest_max_workers"], 4)
+        self.assertEqual(ma.concurrency_hint("constrained", 6)["vitest_max_workers"], 2)
+        self.assertEqual(ma.concurrency_hint("constrained", 2)["vitest_max_workers"], 1)
+        self.assertEqual(ma.concurrency_hint("constrained", 64)["vitest_max_workers"], 4)
+        self.assertEqual(ma.concurrency_hint("high-pressure", 12)["vitest_max_workers"], 2)
+        self.assertIsNone(ma.concurrency_hint("normal", 12))
+
+    def test_a_calm_host_is_normal_with_no_hints(self):
+        v, _ = self.check(io=0.5, load=3.0, compressor=0.07)
+        self.assertEqual((v["mode"], v["admit"], v["concurrency_hint"]), ("normal", True, None))
+
+    def test_free_disk_below_100_gib_refuses_in_every_mode(self):
+        for kw in (dict(io=0.1), dict(io=100.0), dict(load=60.0, critical=True)):
+            v, _ = self.check(disk=99 * GIB, **kw)
+            self.assertFalse(v["admit"], kw)
+            self.assertTrue(any("heavy floor" in r for r in v["reasons"]), kw)
+        self.assertTrue(self.check(disk=100 * GIB, io=0.1)[0]["admit"])
+
+    def test_swap_that_cannot_grow_refuses_in_every_mode(self):
+        full = {"total": 7 * GIB, "used": int(6.8 * GIB), "free": int(0.2 * GIB)}
+        v, _ = self.check(swap=full, disk=90 * GIB, io=0.1)
+        self.assertTrue(any("cannot grow" in r for r in v["reasons"]))
+
+    def test_each_unreadable_input_fails_closed(self):
+        base = metrics(**self.HOST)
+        base["lane_cap"] = 2
+        for key in ("pressure_level", "swap_io_mib_s", "compressor_ratio", "load_per_core", "heavy_procs", "swap", "disk_free"):
+            m = dict(base, **{key: None})
+            v, _ = ma.adaptive_decide(m, [(990.0, 1), (1000.0, 1)], None, 1000.0, True, 12)
+            self.assertFalse(v["admit"], key)
+            self.assertTrue(any("fails closed" in r for r in v["reasons"]), key)
+        v, _ = ma.adaptive_decide(dict(base, pressure_level=3), [], None, 1000.0, True, 12)
+        self.assertFalse(v["admit"])
+
+    def test_one_task_at_a_time_in_constrained_and_high_pressure(self):
+        running = [{"root_pid": 5, "root_comm": "cargo", "procs": 2, "rss_bytes": 1, "cpu_s": 1.0, "idle": False, "member_cpu": {5: 1.0}}]
+        v, _ = self.check(io=100.0, workloads=running, lane_cap=2)
+        self.assertFalse(v["admit"])
+        self.assertIn("one heavy task at a time", v["reasons"][0])
+        normal, _ = self.check(io=0.1, workloads=running, lane_cap=2)
+        self.assertTrue(normal["admit"], "normal mode keeps the lane cap, which the disk gate still enforces")
+        v, _ = self.check(load=60.0, critical=True, workloads=running, lane_cap=2)
+        self.assertFalse(v["admit"])
+        v, _ = self.check(load=60.0, critical=True, workloads=[], lane_cap=2)
+        self.assertTrue(v["admit"])
+        idle = [dict(running[0], idle=True)]
+        self.assertTrue(self.check(io=100.0, workloads=idle)[0]["admit"])
+
+    def test_normal_mode_lane_cap_is_the_existing_one(self):
+        running = [{"root_pid": 5, "root_comm": "cargo", "procs": 2, "rss_bytes": 1, "cpu_s": 1.0, "idle": False, "member_cpu": {5: 1.0}}]
+        v, _ = self.check(io=0.1, workloads=running, lane_cap=1)
+        self.assertFalse(v["admit"])
+        self.assertIn("heavy lanes full", v["reasons"][0])
+
+    def test_hysteresis_leaves_one_mode_at_a_time_after_three_spaced_good_checks(self):
+        a = dict(ma.new_astate(), mode="critical")
+        calm = dict(io=0.1, load=3.0, compressor=0.05)
+        seen, t = [], 1000.0
+        for _ in range(9):
+            v, a = self.check(a, now=t, **calm)
+            seen.append(v["mode"])
+            t += 31.0
+        self.assertEqual(seen, ["critical", "critical", "high-pressure", "high-pressure", "high-pressure", "constrained", "constrained", "constrained", "normal"])
+
+    def test_checks_closer_than_min_spacing_do_not_count_and_a_bad_check_resets(self):
+        a = dict(ma.new_astate(), mode="high-pressure")
+        calm = dict(io=0.1, load=3.0, compressor=0.05)
+        for dt in (0, 5, 10, 15):
+            v, a = self.check(a, now=1000.0 + dt, **calm)
+        self.assertEqual((v["mode"], a["down_streak"]), ("high-pressure", 1))
+        v, a = self.check(a, now=1100.0, io=100.0, load=3.0)         # a constrained reading is still lower than high-pressure: counts
+        self.assertEqual(a["down_streak"], 2)
+        v, a = self.check(a, now=1131.0, load=60.0, critical=True)   # high-pressure again: streak resets
+        self.assertEqual((v["mode"], a["down_streak"]), ("high-pressure", 0))
+
+    def test_escalation_is_immediate_and_can_skip_modes(self):
+        v, a = self.check(ma.new_astate(), levels=((990.0, 2), (1000.0, 2)), load=50.0)
+        self.assertEqual(v["mode"], "critical")
+
+    def test_smoothed_swap_growth_is_reported_but_never_decides(self):
+        a, v = None, None
+        for i in range(6):
+            used = int((5.0 + 1.5 * i) * GIB)
+            v, a = self.check(a, now=1000.0 + 30 * i, io=0.1, swap={"total": 7 * GIB, "used": used, "free": 7 * GIB - used})
+        self.assertTrue(v["backstop"])
+        self.assertGreater(v["swap_growth_mib_min"], 1024.0)
+        self.assertTrue(v["admit"] and v["mode"] == "normal")
+        a = None
+        for i, used in enumerate((5.5, 6.7, 5.4, 6.6, 5.5, 6.6)):   # idle +-1.2 GB swings
+            v, a = self.check(a, now=1000.0 + 30 * i, io=0.1, swap={"total": 7 * GIB, "used": int(used * GIB), "free": int((7 - used) * GIB)})
+        self.assertFalse(v["backstop"])
+
+    def test_the_state_machine_is_a_pure_function_of_its_inputs(self):
+        args = dict(levels=((990.0, 4), (1000.0, 4)), io=100.0, load=3.0)
+        first = self.check(**args)
+        self.assertEqual(first, self.check(**args))
+
+    def test_enforce_choice_defaults_to_old_and_only_adaptive_switches(self):
+        self.assertEqual(ma.ADMISSION_ENFORCE, "old")
+        self.assertEqual(ma.enforce_choice({}), "old")
+        self.assertEqual(ma.enforce_choice({ma.ENFORCE_ENV: "adaptive"}), "adaptive")
+        for junk in ("ADAPTIVE", "1", "true", "shadow", " adaptive"):
+            self.assertEqual(ma.enforce_choice({ma.ENFORCE_ENV: junk}), "old")
+
+
+class ResponsivenessProbe(unittest.TestCase):
+    """Scheduler-lag signal, plus the symptom reported on the 16 GiB host: swap I/O 198.5 MiB/s with load/core 0.8 and compressor 7%."""
+
+    HOST = AdaptiveAdmission.HOST
+    check = AdaptiveAdmission.check
+
+    def test_reported_symptom_admits_one_task_in_adaptive_mode(self):
+        v, _ = self.check(io=198.5, load=0.8 * 12, compressor=0.07)
+        self.assertEqual((v["mode"], v["admit"]), ("constrained", True), v["reasons"])
+        self.assertEqual(v["concurrency_hint"]["heavy_tasks_at_once"], 1)
+        busy, _ = self.check(io=198.5, load=0.8 * 12, compressor=0.07, workloads=[{"idle": False}])
+        self.assertFalse(busy["admit"])
+
+    def test_lag_raises_but_never_lowers_the_mode(self):
+        base = dict(io=198.5, load=9.6, compressor=0.07)
+        for lag, mode in ((5.0, "constrained"), (60.0, "constrained"), (300.0, "high-pressure"), (1500.0, "critical")):
+            v, _ = self.check(sched_lag_ms=lag, critical=True, **base)
+            self.assertEqual(v["mode"], mode, lag)
+        v, _ = self.check(sched_lag_ms=1.0, levels=((990.0, 4), (1000.0, 4)), load=3.0)
+        self.assertNotEqual(v["mode"], "normal", "a fast probe never overrides a pressure signal")
+        v, _ = self.check(sched_lag_ms=None, **base)
+        self.assertEqual(v["mode"], "constrained", "an unavailable probe contributes nothing")
+
+    def test_probe_measures_overshoot_and_survives_failure(self):
+        ticks = iter(x for i in range(12) for x in (i, i + 0.01 + (0.4 if i == 11 else 0.001)))
+        self.assertGreaterEqual(ma.sched_lag_probe(sleep=lambda s: None, clock=lambda: next(ticks)), 0.0)
+        def boom(_):
+            raise OSError("no")
+        self.assertIsNone(ma.sched_lag_probe(sleep=boom))
+
+
+class AdaptiveWiring(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = str(pathlib.Path(self.tmp.name) / "state.json")
+        self.logged = []
+
+    def run_check(self, env=None, disk=(True, "ok"), critical=False, io=100.0, level=1, load=3.0):
+        host = dict(cpus=12, swap={"total": 7 * GIB, "used": 6 * GIB, "free": GIB}, disk=112 * GIB)
+        pages = int(io * 1024 ** 2 * 10 / PAGE)
+        calls = iter([sample(0, level=level, load=load, **host), sample(10, level=level, load=load, swapins=pages, **host)])
+        deps = {"sample": lambda: next(calls), "sleep": lambda s: None, "now": lambda: 1000.0, "disk": lambda w: disk, "lane_cap": lambda: 2, "lock": ma.state_lock,
+                "owned": lambda p: [], "env": env or {}, "shadow_log": lambda path, rec: self.logged.append((path, rec))}
+        return ma.assess("heavy", 10.0, self.state, False, deps, critical)
+
+    def test_default_keeps_the_old_verdict_and_logs_the_adaptive_one_beside_it(self):
+        v = self.run_check()
+        self.assertEqual(v["policy"], "old")
+        self.assertFalse(v["admit"])
+        self.assertTrue(any("swap I/O" in r for r in v["reasons"]))
+        self.assertTrue(v["adaptive"]["admit"] and v["adaptive"]["shadow"])
+        self.assertEqual(v["adaptive"]["mode"], "constrained")
+        path, rec = self.logged[0]
+        self.assertEqual(path.name, "shadow.jsonl")
+        self.assertEqual((rec["policy"], rec["admit"], rec["adaptive"]["admit"], rec["adaptive"]["mode"]), ("old", False, True, "constrained"))
+        self.assertEqual(rec["old"]["admit"], False)
+
+    def test_owner_enforcement_lets_the_adaptive_rules_decide(self):
+        v = self.run_check(env={ma.ENFORCE_ENV: "adaptive"})
+        self.assertEqual(v["policy"], "adaptive")
+        self.assertTrue(v["admit"], v["reasons"])
+        self.assertFalse(v["adaptive"]["shadow"])
+        self.assertFalse(v["old"]["admit"])
+        self.assertTrue(v["adaptive"]["concurrency_hint"])
+
+    def test_the_disk_gate_still_has_the_last_word_when_enforcing(self):
+        v = self.run_check(env={ma.ENFORCE_ENV: "adaptive"}, disk=(False, "below heavy floor"))
+        self.assertFalse(v["admit"])
+        self.assertIn("disk gate: below heavy floor", v["reasons"])
+        self.assertFalse(self.logged[0][1]["admit"])
+
+    def test_high_pressure_needs_the_critical_declaration_end_to_end(self):
+        env = {ma.ENFORCE_ENV: "adaptive"}
+        self.assertFalse(self.run_check(env=env, load=60.0, io=1.0)["admit"])
+        self.assertTrue(self.run_check(env=env, load=60.0, io=1.0, critical=True)["admit"])
+
+    def test_the_latch_file_keeps_its_four_keys_and_the_adaptive_state_has_its_own_sidecar(self):
+        self.run_check()
+        latch = json.loads(pathlib.Path(self.state).read_text())
+        self.assertEqual(set(latch) - {"p2_hist", "p2_last", "p2_first"}, {"latched", "ok_streak", "last_ok", "levels"})
+        side = json.loads(pathlib.Path(ma.astate_path(self.state)).read_text())
+        self.assertTrue(ma.valid_astate(side))
+        self.assertEqual(side["mode"], "constrained")
+
+    def test_a_corrupt_adaptive_sidecar_refuses_that_check_then_resets(self):
+        self.run_check()
+        pathlib.Path(ma.astate_path(self.state)).write_text('{"mode": "turbo"}')
+        v = self.run_check()
+        self.assertFalse(v["adaptive"]["admit"])
+        self.assertTrue(any("adaptive state corrupt" in r for r in v["adaptive"]["reasons"]))
+        self.assertTrue(self.run_check()["adaptive"]["admit"])
+
+    def test_light_work_is_untouched(self):
+        calls = iter([sample(0), sample(10)])
+        deps = {"sample": lambda: next(calls), "sleep": lambda s: None, "now": lambda: 1.0, "disk": lambda w: (True, "ok")}
+        v = ma.assess("light", 10.0, self.state, True, deps)
+        self.assertNotIn("adaptive", v)
+        self.assertFalse(pathlib.Path(ma.astate_path(self.state)).exists())
+
+    def test_the_shadow_log_is_written_privately_and_rotates(self):
+        path = pathlib.Path(self.tmp.name) / "log" / "shadow.jsonl"
+        ma.append_shadow_log(path, {"a": 1})
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        ma.append_shadow_log(path, {"b": 2}, max_bytes=1)
+        self.assertEqual(json.loads(path.read_text()), {"b": 2})
+        self.assertTrue(path.with_name("shadow.jsonl.1").exists())
+        ma.append_shadow_log(pathlib.Path("/nonexistent-root-dir/x/shadow.jsonl"), {"c": 3})   # never raises
+
+
 if __name__ == "__main__":
     unittest.main()

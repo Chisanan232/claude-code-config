@@ -71,6 +71,32 @@ SYSCTL, PS, VM_STAT = "/usr/sbin/sysctl", "/bin/ps", "/usr/bin/vm_stat"   # abso
 LSOF = "/usr/sbin/lsof"
 PS_FIELDS = "pid=,ppid=,state=,etime=,time=,pcpu=,rss=,comm="   # comm last (it may contain spaces); never args/command: command lines can carry secrets
 MAX_STATE_BYTES = 64 * 1024
+
+# ---- adaptive heavy-work admission (shadow-first; ADR 0017 revision 3) --------------------------------------------------------
+# The adaptive policy is computed and logged beside the existing verdict on every heavy check. It DECIDES only when the owner sets
+# ADMISSION_ENFORCE to "adaptive" here (a reviewed commit) or exports CAE_MEMORY_ADMISSION_ENFORCE=adaptive in the owner's own
+# environment. An agent never sets either. Rollback: revert the commit that flips the constant, unset the variable, or set
+# MODE_ENTER back to values that never trigger. Hard protections below are not in any table and no mode or variable relaxes them.
+ADMISSION_ENFORCE = "old"                      # "old" = the swap I/O / pressure-1 rules decide; "adaptive" = the modes decide
+ENFORCE_ENV = "CAE_MEMORY_ADMISSION_ENFORCE"
+MODES = ("normal", "constrained", "high-pressure", "critical")
+# Calibrated on a 16 GiB, 12-core laptop (docs/RESOURCE-ADMISSION.md "Host calibration"): idle there is pressure 1-2, swap I/O
+# 57-223 MiB/s, compressor 6-7%, load/core 0.2-0.35, so none of those alone may refuse. Swap I/O only picks CONSTRAINED (hints,
+# one task); it never refuses and swap USED is not read at all for admission.
+MODE_ENTER = {"constrained": {"swap_io_mib_s": 16.0, "compressor_ratio": 0.20, "load_per_core": 1.0},
+              "high-pressure": {"compressor_ratio": 0.30, "load_per_core": 2.0},   # each needs pressure >= 2
+              "critical": {"load_per_core": 3.0}}                                  # early guard: load > 3x cores while pressure >= 2
+# Responsiveness probe: scheduler overshoot (ms) of short sleeps. Escalate-only: a slow probe can raise the mode, a fast one never lowers it or
+# overrides a pressure/load signal; an unavailable probe contributes nothing. Thresholds are proposals pending owner approval (ADR 0017 rev 16).
+LAG_PROBE_SAMPLES, LAG_PROBE_SLEEP = 12, 0.01
+LAG_MS = {"constrained": 50.0, "high-pressure": 250.0, "critical": 1000.0}
+L4_MIN_SAMPLES = 3         # level 4 is sustained after this many consecutive samples ...
+L4_MIN_SECONDS = 15.0      # ... or when it has lasted this long (cadence-independent)
+L4_STALE = 60.0            # an older level-4 sighting does not join a new run
+SWAP_BACKSTOP_MIB_MIN = 1024.0   # smoothed swap-used growth, reported only
+SWAP_HIST_KEEP, SWAP_HIST_SPAN, SWAP_HIST_MIN_SPAN = 8, 600.0, 60.0
+HINT_NODE_OLD_SPACE_MB = 2048
+HINT_MAX_VITEST_WORKERS = 4
 LOCK_WAIT = 10.0
 
 
@@ -616,6 +642,215 @@ def decide(weight, m, state, now):
     return {"admit": not reasons, "reasons": reasons, "warnings": warnings, "weight": weight}, st
 
 
+# ---- adaptive decision (pure; ADR 0017 revision 3) ----------------------------------------------------------------------------
+def new_astate():
+    return {"mode": "normal", "down_streak": 0, "last_down": 0.0, "l4_count": 0, "l4_first": None, "l4_last": None,
+            "seen_t": None, "swap_hist": []}
+
+
+def _num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def valid_astate(a):
+    """True for a well-formed adaptive sub-state; anything else is reported as a problem and reset (that check refuses)."""
+    try:
+        return (isinstance(a, dict) and a.get("mode") in MODES and type(a.get("down_streak")) is int and 0 <= a["down_streak"] < EXIT_SAMPLES
+                and _num(a.get("last_down")) and type(a.get("l4_count")) is int and 0 <= a["l4_count"] <= 10000
+                and all(a.get(k) is None or _num(a.get(k)) for k in ("l4_first", "l4_last", "seen_t"))
+                and isinstance(a.get("swap_hist"), list) and len(a["swap_hist"]) <= SWAP_HIST_KEEP
+                and all(isinstance(e, list) and len(e) == 2 and _num(e[0]) and _num(e[1]) for e in a["swap_hist"]))
+    except (KeyError, TypeError, OverflowError):
+        return False
+
+
+def track_level4(a, levels, now):
+    """Fold (time, pressure level) readings into the consecutive level-4 run. A single blip is not a sustained level 4."""
+    seen = a["seen_t"]
+    if seen is not None and seen > now + 1:   # clock stepped back or tampered: restart the run
+        a.update(l4_count=0, l4_first=None, l4_last=None, seen_t=None)
+        seen = None
+    for t, lvl in sorted((x for x in levels if x[0] is not None and x[1] in VALID_LEVELS), key=lambda x: x[0]):
+        if seen is not None and t <= seen:
+            continue   # already folded in by an earlier check
+        seen = t
+        if lvl >= PRESSURE_CRITICAL:
+            if a["l4_count"] and a["l4_last"] is not None and t - a["l4_last"] <= L4_STALE:
+                a["l4_count"] += 1
+            else:
+                a["l4_count"], a["l4_first"] = 1, t
+            a["l4_last"] = t
+        else:
+            a.update(l4_count=0, l4_first=None, l4_last=None)
+    a["seen_t"] = seen
+    return a["l4_count"] >= L4_MIN_SAMPLES or (a["l4_count"] >= 2 and a["l4_last"] - a["l4_first"] >= L4_MIN_SECONDS)
+
+
+def smoothed_swap_growth(a, m, now):
+    """Smoothed swap-USED growth in MiB/min (mean of the newest two readings against the oldest two), or None until the history spans
+    SWAP_HIST_MIN_SPAN. Reported as a backstop only: idle swap swings +-1.2 GB between adjacent samples and it never admits or refuses."""
+    sw = m.get("swap")
+    if sw and sw.get("used") is not None and _num(now):
+        a["swap_hist"] = ([e for e in a["swap_hist"] if 0 <= now - e[0] <= SWAP_HIST_SPAN] + [[now, sw["used"]]])[-SWAP_HIST_KEEP:]
+    h = a["swap_hist"]
+    if len(h) < 4 or h[-1][0] - h[0][0] < SWAP_HIST_MIN_SPAN:
+        return None
+    first, last = h[:2], h[-2:]
+    dt = sum(e[0] for e in last) / 2 - sum(e[0] for e in first) / 2
+    if dt <= 0:
+        return None
+    return (sum(e[1] for e in last) / 2 - sum(e[1] for e in first) / 2) / MIB / (dt / 60)
+
+
+def sched_lag_probe(sleep=time.sleep, clock=time.monotonic, n=LAG_PROBE_SAMPLES):
+    """p90 scheduler overshoot in ms of n short sleeps (about n * 10 ms): a direct measure of whether the host is responsive, which swap I/O
+    history is not. None if the probe cannot run."""
+    try:
+        over = []
+        for _ in range(n):
+            t = clock()
+            sleep(LAG_PROBE_SLEEP)
+            over.append(max(0.0, (clock() - t - LAG_PROBE_SLEEP) * 1000))
+        over.sort()
+        return over[min(len(over) - 1, int(len(over) * 0.9))]
+    except (OSError, ValueError):
+        return None
+
+
+def classify_mode(m, l4_sustained, l4_count):
+    """(target mode, why) from the readable signals alone, before hysteresis. Unreadable signals are skipped here and fail closed in
+    adaptive_hard_reasons()."""
+    lvl, io, cr, lpc = m.get("pressure_level"), m.get("swap_io_mib_s"), m.get("compressor_ratio"), m.get("load_per_core")
+    warn = lvl in VALID_LEVELS and lvl >= PRESSURE_WARN
+    lag = m.get("sched_lag_ms")
+    lag = lag if _num(lag) else None
+    if l4_sustained:
+        return "critical", [f"memory pressure level 4 sustained ({l4_count} consecutive samples)"]
+    if lag is not None and lag >= LAG_MS["critical"]:
+        return "critical", [f"scheduler lag {lag:.0f} ms >= {LAG_MS['critical']:g} ms: host unresponsive"]
+    if warn and lpc is not None and lpc > MODE_ENTER["critical"]["load_per_core"]:
+        return "critical", [f"load per core {lpc:.1f} > {MODE_ENTER['critical']['load_per_core']:g} while pressure level {lvl}"]
+    hp, why = MODE_ENTER["high-pressure"], []
+    if warn and cr is not None and cr >= hp["compressor_ratio"]:
+        why.append(f"compressor {cr:.0%} >= {hp['compressor_ratio']:.0%} at pressure level {lvl}")
+    if warn and lpc is not None and lpc >= hp["load_per_core"]:
+        why.append(f"load per core {lpc:.1f} >= {hp['load_per_core']:g} at pressure level {lvl}")
+    if lpc is not None and lpc >= ENTER["load_per_core_heavy"]:
+        why.append(f"load per core {lpc:.1f} >= {ENTER['load_per_core_heavy']:g} (the old refusal bound, at any pressure level)")
+    if lag is not None and lag >= LAG_MS["high-pressure"]:
+        why.append(f"scheduler lag {lag:.0f} ms >= {LAG_MS['high-pressure']:g} ms (host sluggish)")
+    if l4_count >= 2:
+        why.append(f"memory pressure level 4 seen in {l4_count} consecutive samples (not yet sustained)")
+    if why:
+        return "high-pressure", why
+    c, why = MODE_ENTER["constrained"], []
+    if warn:
+        why.append(f"memory pressure level {lvl}")
+    if lag is not None and lag >= LAG_MS["constrained"]:
+        why.append(f"scheduler lag {lag:.0f} ms >= {LAG_MS['constrained']:g} ms")
+    if l4_count == 1:
+        why.append("one level-4 sample (blip, not sustained)")
+    if io is not None and io >= c["swap_io_mib_s"]:
+        why.append(f"swap I/O {io:.1f} MiB/s (informational: never refuses)")
+    if cr is not None and cr >= c["compressor_ratio"]:
+        why.append(f"compressor {cr:.0%} >= {c['compressor_ratio']:.0%}")
+    if lpc is not None and lpc >= c["load_per_core"]:
+        why.append(f"load per core {lpc:.1f} >= {c['load_per_core']:g}")
+    return ("constrained", why) if why else ("normal", [])
+
+
+def adaptive_hard_reasons(m):
+    """Hard protections: independent of every mode and never tunable. Unreadable inputs fail closed."""
+    r = []
+    names = (("pressure_level", "pressure level"), ("swap_io_mib_s", "swap I/O rate"), ("compressor_ratio", "compressor size"),
+             ("load_per_core", "load"), ("heavy_procs", "process list"), ("swap", "swap usage"), ("disk_free", "free disk"))
+    for key, label in names:
+        if m.get(key) is None or (key == "pressure_level" and m[key] not in VALID_LEVELS):
+            r.append(f"{label} unreadable or out of range: heavy work fails closed")
+    if m.get("disk_free") is not None and m["disk_free"] < SWAP_GROWTH_DISK_FLOOR:
+        r.append(f"free disk {m['disk_free'] / GIB:.0f} GiB is below the {SWAP_GROWTH_DISK_FLOOR // GIB} GiB heavy floor")
+    if swap_cannot_grow(m):
+        r.append("swap is nearly full and cannot grow (free disk below the heavy floor)")
+    return r
+
+
+def concurrency_hint(mode, cores):
+    """What a heavy task should run with. None in normal mode. Never the default worker count (cores - 1) on this shared host."""
+    if mode == "normal":
+        return None
+    cores = cores or 1
+    workers = max(1, min(HINT_MAX_VITEST_WORKERS, cores // 3))
+    if mode != "constrained":
+        workers = min(workers, 2)
+    return {"vitest_max_workers": workers, "never_default_workers": True,
+            "node_options": f"--max-old-space-size={HINT_NODE_OLD_SPACE_MB}", "nice": "nice -n 10", "taskpolicy": "taskpolicy -b",
+            "pnpm_workspace_concurrency": 1, "exclusive": ["playwright and build never run at the same time"], "heavy_tasks_at_once": 1}
+
+
+def adaptive_decide(m, levels, astate, now, critical=False, cores=None):
+    """Pure. (verdict, new astate). `levels` = [(time, pressure level)] of this check's samples; `critical` = the caller declared the
+    task critical (required in high-pressure). Modes only add duties (hints, one task at a time); the hard protections are applied
+    first and are not tunable. Leaving a mode takes EXIT_SAMPLES good checks MIN_SPACING apart, one mode at a time."""
+    a = dict(new_astate())
+    a.update(astate or {})
+    a["swap_hist"] = [list(e) for e in a["swap_hist"]]
+    sustained = track_level4(a, levels, now)
+    growth = smoothed_swap_growth(a, m, now)
+    target, why = classify_mode(m, sustained, a["l4_count"])
+    cur = a["mode"]
+    if a["last_down"] > now:
+        a["down_streak"], a["last_down"] = 0, 0.0   # clock stepped back or tampered
+    if MODES.index(target) >= MODES.index(cur):
+        a.update(mode=target, down_streak=0)
+    else:
+        if a["down_streak"] == 0 or now - a["last_down"] >= MIN_SPACING:
+            a["down_streak"] += 1
+            a["last_down"] = now
+        if a["down_streak"] >= EXIT_SAMPLES:
+            a.update(mode=MODES[MODES.index(cur) - 1], down_streak=0)
+    mode = a["mode"]
+    reasons, warnings = adaptive_hard_reasons(m), []
+    if mode != target:
+        warnings.append(f"hysteresis: mode {mode}, signals say {target} ({a['down_streak']}/{EXIT_SAMPLES} good checks >= {MIN_SPACING}s apart)")
+    if mode == "critical":
+        reasons.append("mode critical: " + "; ".join(why or [f"recovering, {a['down_streak']}/{EXIT_SAMPLES} good checks"]))
+    else:
+        running = [w for w in m.get("heavy_workloads") or [] if not w["idle"]]
+        n_running = len(running) if m.get("heavy_workloads") else int(any((m.get("heavy_procs") or {}).values()))
+        cap = (m.get("lane_cap") or HEAVY_LANE_CAP) if mode == "normal" else 1
+        if n_running >= cap:
+            reasons.append(f"{n_running} heavy workload(s) running: {'heavy lanes full' if mode == 'normal' else 'one heavy task at a time in mode ' + mode} (cap {cap})")
+        if mode == "high-pressure" and not critical:
+            reasons.append("mode high-pressure admits only a task declared critical (check --critical)")
+    backstop = growth is not None and growth > SWAP_BACKSTOP_MIB_MIN
+    if backstop:
+        warnings.append(f"swap-used growth {growth:.0f} MiB/min (smoothed) above {SWAP_BACKSTOP_MIB_MIN:.0f}: backstop report, does not affect admission")
+    verdict = {"admit": not reasons, "mode": mode, "target_mode": target, "mode_signals": why, "reasons": reasons, "warnings": warnings,
+               "concurrency_hint": concurrency_hint(mode, cores), "swap_growth_mib_min": growth, "backstop": backstop,
+               "declared_critical": bool(critical)}
+    return verdict, a
+
+
+def enforce_choice(env=None):
+    """'adaptive' only when the owner chose it (constant or own environment); any other value keeps the old rules."""
+    value = (os.environ if env is None else env).get(ENFORCE_ENV) or ADMISSION_ENFORCE
+    return "adaptive" if value == "adaptive" else "old"
+
+
+def append_shadow_log(path, record, max_bytes=1024 * 1024):
+    """One JSON line per heavy check next to the state file. Best effort: a log failure never changes a verdict."""
+    try:
+        p = pathlib.Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if p.exists() and p.stat().st_size > max_bytes:
+            os.replace(p, p.with_name(p.name + ".1"))
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
 # ---- state -----------------------------------------------------------------------------------------------------------
 def load_state(path):
     """(state, problem). A missing file is a clean start; unreadable, non-regular or malformed state is reported and latches heavy work."""
@@ -721,6 +956,37 @@ def save_state(path, state):
         _write_private(p2_path(path), {k: state[k] for k in P2_KEYS if k in state})
 
 
+def astate_path(path):
+    """The adaptive sub-state lives beside the latch file, never inside it: a checkout without this layer rewrites the latch file with
+    its own keys on every check (the same lesson as the P2 sidecar), which would erase it."""
+    p = pathlib.Path(path)
+    return p.with_name(p.name + ".adaptive")
+
+
+def load_astate(path):
+    """(adaptive state, problem). Missing = clean start. Unreadable or malformed = a fresh state plus a problem, which refuses that check."""
+    try:
+        fd = os.open(str(astate_path(path)), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return new_astate(), None
+    except OSError as exc:
+        return new_astate(), f"adaptive state unreadable: {exc.strerror or type(exc).__name__}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return new_astate(), "adaptive state is not a regular file"
+        raw = os.read(fd, MAX_STATE_BYTES + 1)
+        d = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_STATE_BYTES else None
+    except (OSError, ValueError, UnicodeDecodeError, OverflowError):
+        d = None
+    finally:
+        os.close(fd)
+    return (d, None) if valid_astate(d) else (new_astate(), "adaptive state corrupt: reset")
+
+
+def save_astate(path, a):
+    _write_private(astate_path(path), a)
+
+
 # ---- disk gate composition -------------------------------------------------------------------------------------------
 def disk_gate(weight, run=subprocess.run):
     """Ask the EXISTING SPE-109 gate. Anything other than rc 0 refuses. Returns (admit, message)."""
@@ -771,7 +1037,7 @@ def read_lane_cap():
 
 
 # ---- CLI -------------------------------------------------------------------------------------------------------------
-def assess(weight, window, state_path, memory_only, deps):
+def assess(weight, window, state_path, memory_only, deps, critical=False):
     s1 = deps["sample"]()
     deps["sleep"](window)
     s2 = deps["sample"]()
@@ -779,26 +1045,47 @@ def assess(weight, window, state_path, memory_only, deps):
     if weight == "heavy":
         m["owned"] = deps["owned"](state_path) if deps.get("owned") else read_owned(state_path)
         m["lane_cap"] = deps["lane_cap"]() if deps.get("lane_cap") else read_lane_cap()
+        m["sched_lag_ms"] = deps["probe"]() if deps.get("probe") else None
         try:
             with deps["lock"](state_path):
                 state, problem = load_state(state_path)
                 verdict, new_state = decide(weight, m, state, deps["now"]())
+                astate, aproblem = load_astate(state_path)
+                shadow, new_astate_ = adaptive_decide(
+                    m, [(s1.get("time"), s1.get("pressure_level")), (s2.get("time"), s2.get("pressure_level"))],
+                    astate, deps["now"](), critical, s2.get("cpus"))
+                for bad in (problem, aproblem):
+                    if bad:
+                        shadow["admit"] = False
+                        shadow["reasons"] = shadow["reasons"] + [bad]
                 if problem:
                     verdict["admit"] = False
                     verdict["reasons"] = verdict["reasons"] + [problem]
                 try:
                     save_state(state_path, new_state)
+                    save_astate(state_path, new_astate_)
                 except OSError as exc:   # a refusal that cannot be remembered must not become an admission
                     verdict["admit"] = False
                     verdict["reasons"] = verdict["reasons"] + [f"state unwritable ({exc.strerror or type(exc).__name__}): heavy work fails closed"]
+                    shadow["admit"] = False
+                    shadow["reasons"] = shadow["reasons"] + ["state unwritable: heavy work fails closed"]
         except OSError as exc:
             verdict, _ = decide(weight, m, {"latched": True}, deps["now"]())
             verdict["admit"] = False
             verdict["reasons"] = verdict["reasons"] + [f"{exc}: heavy work fails closed"]
+            shadow = {"admit": False, "mode": None, "target_mode": None, "mode_signals": [], "reasons": [f"{exc}: heavy work fails closed"],
+                      "warnings": [], "concurrency_hint": None, "swap_growth_mib_min": None, "declared_critical": bool(critical)}
+        verdict["policy"] = enforce_choice(deps.get("env"))
+        verdict["old"] = {"admit": verdict["admit"], "reasons": list(verdict["reasons"])}
+        if verdict["policy"] == "adaptive":   # the adaptive rules decide; the disk gate below still has the last word
+            verdict["admit"], verdict["reasons"] = shadow["admit"], list(shadow["reasons"])
+            verdict["warnings"] = verdict.get("warnings", []) + list(shadow["warnings"])
+        verdict["adaptive"] = dict(shadow, shadow=verdict["policy"] == "old")
     else:
         verdict, _ = decide(weight, m, None, deps["now"]())
     verdict["idle_orphans"] = [{k: r.get(k) for k in ("pid", "comm", "age_s", "cwd")} for r in m.get("idle_procs") or []]
     verdict["memory"] = {k: m[k] for k in ("pressure_level", "swap_io_mib_s", "compressor_ratio", "load_per_core", "disk_free")}
+    verdict["memory"]["sched_lag_ms"] = m.get("sched_lag_ms")
     verdict["memory"]["swap_used_fraction"] = (m["swap"]["used"] / m["swap"]["total"]) if m.get("swap") and m["swap"]["total"] else None
     if not memory_only and weight:
         ok, msg = deps["disk"](weight)
@@ -806,17 +1093,23 @@ def assess(weight, window, state_path, memory_only, deps):
         if not ok:
             verdict["admit"] = False
             verdict["reasons"] = verdict["reasons"] + [f"disk gate: {msg}"]
+    if weight == "heavy":   # the record carries the final outcome of whichever rules decided, after the disk gate
+        (deps.get("shadow_log") or append_shadow_log)(pathlib.Path(state_path).parent / "shadow.jsonl", {
+            "ts": deps["now"](), "policy": verdict["policy"], "admit": verdict["admit"], "old": verdict["old"],
+            "adaptive": {k: verdict["adaptive"].get(k) for k in ("admit", "mode", "target_mode", "mode_signals", "reasons", "swap_growth_mib_min", "declared_critical")},
+            "disk_gate_admit": (verdict.get("disk_gate") or {}).get("admit"), "memory": verdict["memory"]})
     return verdict
 
 
 def main(argv=None, deps=None):
-    d = {"sample": take_sample, "sleep": time.sleep, "now": time.time, "disk": disk_gate, "lock": state_lock}
+    d = {"sample": take_sample, "sleep": time.sleep, "now": time.time, "disk": disk_gate, "lock": state_lock, "probe": sched_lag_probe}
     d.update(deps or {})
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check")
     c.add_argument("--weight", required=True, choices=("heavy", "light"))
     c.add_argument("--memory-only", action="store_true")
+    c.add_argument("--critical", action="store_true", help="declare this task critical (the only heavy task admitted in mode high-pressure)")
     s = sub.add_parser("status")
     for p in (c, s):
         p.add_argument("--json", action="store_true")
@@ -829,7 +1122,7 @@ def main(argv=None, deps=None):
         v.pop("admit")
         v["weight"] = None
     else:
-        v = assess(a.weight, window, a.state, a.memory_only, d)
+        v = assess(a.weight, window, a.state, a.memory_only, d, critical=a.critical)
     if a.json:
         print(json.dumps(v, indent=1))
     else:
@@ -841,6 +1134,13 @@ def main(argv=None, deps=None):
             print("  reason:", r)
         for w in v.get("warnings", []):
             print("  note:", w)
+        ad = v.get("adaptive")
+        if ad:
+            print(f"  {'shadow' if ad['shadow'] else 'enforced'} adaptive: {'ADMIT' if ad['admit'] else 'REFUSE'} mode={ad['mode']} (decides: {v['policy']})")
+            for r in ad["reasons"] if ad["shadow"] else []:
+                print("    adaptive reason:", r)
+            if ad.get("concurrency_hint"):
+                print("    concurrency_hint:", json.dumps(ad["concurrency_hint"], sort_keys=True))
     return 0 if a.cmd == "status" or v["admit"] else REFUSE_RC
 
 
