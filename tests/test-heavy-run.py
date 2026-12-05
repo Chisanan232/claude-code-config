@@ -272,23 +272,22 @@ class Wrapper(unittest.TestCase):
         self.assertNotIn('--class', self.argvs('run')[0])
         self.assertIn('unknown workload', out.getvalue())
 
-    def test_a_declared_light_step_runs_at_once_and_never_contacts_the_queue(self):
+    def test_a_declared_light_step_the_classifier_recognises_runs_at_once_and_never_contacts_the_queue(self):
         self.mode('queue')   # lanes full: a heavy step would wait
         out = io.StringIO()
         with contextlib.redirect_stderr(out):
-            code = hr.main(['--label', 'sbom1', '--class', 'light', '--bytes', str(GIB), '--', str(self.dir / 'command')], self.env)
+            code = hr.main(['--label', 'light1', '--class', 'light', '--bytes', str(GIB), '--', 'git', '--version'], self.env)
         self.assertEqual(code, 0)
-        self.assertEqual(self.ran(), 1)
         self.assertEqual(self.calls(), [])
 
-    def test_a_declared_light_step_the_classifier_names_heavy_is_refused_and_not_run(self):
+    def test_a_declared_light_step_the_classifier_cannot_vouch_for_still_goes_through_admission(self):
         self.mode('free')
         out = io.StringIO()
         with contextlib.redirect_stderr(out):
-            code = hr.main(['--label', 'sbom2', '--class', 'light', '--bytes', str(GIB), '--', 'cargo', 'test', '--workspace'], self.env)
-        self.assertEqual(code, 64)
-        self.assertIn('names heavy', out.getvalue())
-        self.assertEqual(self.calls(), [])
+            code = hr.main(['--label', 'light2', '--class', 'light', '--bytes', str(GIB), '--', str(self.dir / 'command')], self.env)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.argvs('run')), 1)
+        self.assertIn('light', self.argvs('run')[0])
 
     def test_a_job_already_inside_a_lane_is_not_charged_again(self):
         self.mode('free')
