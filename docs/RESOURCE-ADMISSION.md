@@ -515,7 +515,8 @@ reverting that commit restores 1 (rollback procedure in the ADR) and the rules b
   with the full listing. A poll is one of: an entry with its state; absent (a readable answer without the entry, confirmed on
   `ABSENT_CONFIRMS` = 2 polls in a row before "missing; refusing"); or unknown (command failure, unparseable or truncated JSON, no `entries`
   list, `readable` false, or a `queue-entry-unreadable` / `queue-unreadable` problem naming the entry). Unknown is retried at the normal poll
-  interval and never cancels the entry; `UNKNOWN_MAX` = 8 unknown polls in a row end the wait with exit 77, the job not started, the entry
+  interval and never cancels the entry; `UNKNOWN_MAX` = 8 unknown polls in a row (about two minutes when the command fails fast; each poll's
+  commands have a 120 s timeout, and the overall wait bound still applies) end the wait with exit 77, the job not started, the entry
   cancelled as for any refusal. Expiry, ownership, re-queue and every admission check are unchanged.
 - `queue enqueue --requeue-capable` (ADR 0017 revision 9a, SPE-176) declares that the waiter re-queues a lost backfilled grant itself.
   - **Stored field.** The entry gets the additive field `requeue_capable: true`. The entry reader accepts only a literal `true`. The
