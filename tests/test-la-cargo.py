@@ -99,7 +99,7 @@ if mode in ('revoked', 'lapsed', 'expired', 'revokedforever', 'adopt'):
 if cmd == 'run':
     job = argv[argv.index('--') + 1:]
     queued = '--queue-id' in argv
-    if mode == 'admit' or (mode == 'queue' and queued):
+    if mode == 'admit' or (mode in ('queue', 'flaky') and queued):
         os.execvp(job[0], job)
     if mode == 'crash':
         sys.exit(1)
@@ -112,6 +112,21 @@ if cmd == 'queue':
         sys.exit(0 if mode != 'enqueue-fails' else 77)
     if sub == 'status':
         waits = int(os.environ.get('FAKE_WAITS', '0'))
+        if mode in ('flaky', 'statusdown', 'absent'):
+            n = counter('polls')
+            bad = [lambda: sys.exit(1), lambda: print('garbage'), lambda: print('{"entries": [{"id"'),
+                   lambda: print(json.dumps({'entries': [], 'problems': ['queue-entry-unreadable: q000001.json: boom'], 'readable': True})),
+                   lambda: print(json.dumps({'entries': [], 'problems': ['queue-unreadable: x'], 'readable': False}))]
+            if mode == 'statusdown':
+                sys.exit(1)
+            if mode == 'absent':
+                print(json.dumps({'entries': [], 'problems': [], 'readable': True}))
+                sys.exit(0)
+            if n < len(bad):
+                bad[n]()
+                sys.exit(0)
+            print(json.dumps({'entries': [{'id': 'q000001', 'state': 'GRANTED' if n > len(bad) else 'QUEUED'}], 'readable': True}))
+            sys.exit(0)
         state = 'GRANTED' if mode == 'queue' and counter('polls') >= waits else 'QUEUED'
         print(json.dumps({'entries': [{'id': 'q000001', 'state': state}]}))
         sys.exit(0)
@@ -302,6 +317,37 @@ class SingleAccounting(LaCargoBase):
         self.assertEqual(enqueue[enqueue.index('--worktree') + 1], os.getcwd())
         waiter = enqueue[enqueue.index('--waiter-pid') + 1]   # SPE-176: the supervising wrapper, so a dead one frees its place
         self.assertTrue(waiter.isdigit() and int(waiter) > 0, waiter)
+
+    def test_failed_or_unreadable_status_polls_are_retried_and_a_healthy_entry_is_never_cancelled(self):
+        (self.dir / 'mode').write_text('flaky')
+        rc, err = self.run_la('build')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(self.lines('cargo.jsonl')), 1)
+        self.assertNotIn(('queue', 'cancel'), self.runner_commands())
+        self.assertIn('unavailable', err)
+        self.assertNotIn('missing', err)
+
+    def test_status_that_stays_unavailable_ends_the_wait_after_the_bound_without_building(self):
+        (self.dir / 'mode').write_text('statusdown')
+        rc, err = self.run_la('build')
+        self.assertEqual(rc, 77)
+        self.assertEqual(self.lines('cargo.jsonl'), [])
+        self.assertEqual(len(self.queue_argvs('status')), la.UNKNOWN_MAX + 1)
+        self.assertIn('unavailable on', err)
+        self.assertIn(('queue', 'cancel'), self.runner_commands())
+
+    def test_an_entry_absent_from_a_readable_listing_is_confirmed_before_it_is_called_missing(self):
+        (self.dir / 'mode').write_text('absent')
+        rc, err = self.run_la('build')
+        self.assertEqual(rc, 77)
+        self.assertEqual(len(self.queue_argvs('status')), la.ABSENT_CONFIRMS)
+        self.assertIn('missing', err)
+        self.assertEqual(self.lines('cargo.jsonl'), [])
+
+    def test_the_checkouts_own_runner_offers_scoped_status(self):
+        real = unittest.mock.patch.object(la, 'RUNNER', str(Path(__file__).resolve().parents[1] / 'scripts/disk-admission.py'))
+        with real:
+            self.assertTrue(la._scoped_supported({}))
 
     def test_queue_timeout_cancels_and_never_builds(self):
         (self.dir / 'mode').write_text('refuse')

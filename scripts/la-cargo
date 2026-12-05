@@ -65,6 +65,12 @@ NOTICE_EVERY_S = 300
 # BACKFILL_REQUEUE_MAX caps the chain too). One poll iteration stays well under the runner's 600 s backfill claim window: the 15 s sleep,
 # advance and status capped at 120 s each, and a refused claim bounded by the runner's own memory-gate (120 s) and lock (5 s) timeouts.
 REQUEUE_MAX = 3
+# A poll whose status query failed, was unparseable, or could not read the entry says nothing about the entry. It is retried; only
+# UNKNOWN_MAX such polls in a row (about two minutes) end the wait, and only a readable answer that lacks the entry on ABSENT_CONFIRMS
+# polls in a row counts as gone. A healthy entry is never cancelled for one failed read (HORO-2679, 2026-12-05).
+UNKNOWN_MAX = 8
+ABSENT_CONFIRMS = 2
+ABSENT_RECHECK_S = 2
 
 
 def free_gib() -> float:
@@ -166,6 +172,41 @@ def _json(text: str) -> dict:
         return {}
 
 
+def entry_status(qid, env, scoped=True):
+    """('entry', dict) | ('absent', None) | ('unknown', why) for one queue entry, from `queue status --json`.
+
+    unknown: the command failed, printed no JSON object, no `entries` list, an unreadable answer (`readable` false), or a problem that
+    names this entry (present but momentarily unreadable). absent: a readable answer that does not list the entry. With `scoped` the
+    runner reads only this entry's own file (`--id`), not the whole historical listing."""
+    extra = ["--id", qid] if scoped else []
+    rc, text = _capture(runner_cmd("queue", "status", "--json", *extra), env)
+    if rc != 0:
+        return ("unknown", f"status exited {rc}")
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return ("unknown", "status output is not JSON")
+    entries = value.get("entries") if isinstance(value, dict) else None
+    if not isinstance(entries, list):
+        return ("unknown", "status output has no entries list")
+    problems = [p for p in value.get("problems", []) if isinstance(p, str)] if isinstance(value.get("problems", []), list) else ["problems"]
+    if value.get("readable") is False or any("queue-unreadable" in p or f"{qid}.json" in p for p in problems):
+        return ("unknown", "status could not read the entry")
+    entry = next((e for e in entries if isinstance(e, dict) and e.get("id") == qid), None)
+    if entry is None:
+        return ("absent", None)
+    return ("entry", entry) if isinstance(entry.get("state"), str) else ("unknown", "entry has no state")
+
+
+def _scoped_supported(env):
+    """False only for a runner that rejects `queue status --id` (an older checkout): the full listing is used instead."""
+    try:
+        with open(RUNNER, "rb") as handle:
+            return b"QUEUE_STATUS_SCOPED" in handle.read(8 * 2**20)
+    except OSError:
+        return False
+
+
 def admitted_build(args, env, sleep=time.sleep, clock=time.monotonic) -> int:
     """Run cargo as the lane holder: reserve directly when a lane is free, else queue and wait for the grant. Called with the
     heavy lock held, so at most one Local Agent build is queued or running at a time. The lane is released when cargo exits."""
@@ -223,13 +264,35 @@ def _queued_build(declare, job, proof, session, env, sleep, clock) -> int:
         print(f"la-cargo: could not queue the build: {why}", file=sys.stderr)
         return REFUSED_EXIT
     claimed, deadline, next_notice, registered, requeues = False, clock() + QUEUE_WAIT_S, 0.0, None, 0
+    absent = unknown = 0
+    scoped = _scoped_supported(env)
     try:
         registered = _register(qid, "la-cargo")
         while clock() < deadline:
             _capture(runner_cmd("queue", "advance"), env)
-            _, listing = _capture(runner_cmd("queue", "status", "--json"), env)
-            entry = next((e for e in _json(listing).get("entries", []) if e.get("id") == qid), None)
-            state = entry.get("state") if entry else None
+            kind, info = entry_status(qid, env, scoped)
+            if kind == "unknown":
+                absent, unknown = 0, unknown + 1
+                if unknown > UNKNOWN_MAX:
+                    print(f"la-cargo: queue status for {qid} was unavailable on {unknown - 1} polls in a row ({info}); refusing. "
+                          "The build was NOT started.", file=sys.stderr)
+                    return REFUSED_EXIT
+                if unknown == 1:
+                    print(f"la-cargo: queue status for {qid} is unavailable ({info}); retrying, not treating the entry as gone.",
+                          file=sys.stderr)
+                sleep(POLL_S)
+                continue
+            unknown = 0
+            if kind == "absent":
+                absent += 1
+                if absent < ABSENT_CONFIRMS:
+                    sleep(ABSENT_RECHECK_S)
+                    continue
+                print(f"la-cargo: queue entry {qid} is missing; refusing.", file=sys.stderr)
+                return REFUSED_EXIT
+            absent = 0
+            entry = info
+            state = entry.get("state")
             if state == "GRANTED":
                 rc = subprocess.call(runner_cmd("run", *declare, "--queue-id", qid, "--", *job), env=env)
                 if os.path.exists(proof):

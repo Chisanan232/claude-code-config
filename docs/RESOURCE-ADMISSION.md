@@ -510,6 +510,14 @@ reverting that commit restores 1 (rollback procedure in the ADR) and the rules b
     verifier) uses `(order or seq, seq)`.
   - **Grants made before the replacement existed.** An in-order grant made while the replacement did not exist yet is not counted as
     having overtaken it.
+- **Waiter status polls: unknown is not missing** (HORO-2679). `heavy-run` and `la-cargo` poll `queue status --json --id QID`, which reads only
+  that entry's own file (`found` true or false, `readable` false when it could not be read); a runner without `QUEUE_STATUS_SCOPED` is polled
+  with the full listing. A poll is one of: an entry with its state; absent (a readable answer without the entry, confirmed on
+  `ABSENT_CONFIRMS` = 2 polls in a row before "missing; refusing"); or unknown (command failure, unparseable or truncated JSON, no `entries`
+  list, `readable` false, or a `queue-entry-unreadable` / `queue-unreadable` problem naming the entry). Unknown is retried at the normal poll
+  interval and never cancels the entry; `UNKNOWN_MAX` = 8 unknown polls in a row (about two minutes when the command fails fast; each poll's
+  commands have a 120 s timeout, and the overall wait bound still applies) end the wait with exit 77, the job not started, the entry
+  cancelled as for any refusal. Expiry, ownership, re-queue and every admission check are unchanged.
 - `queue enqueue --requeue-capable` (ADR 0017 revision 9a, SPE-176) declares that the waiter re-queues a lost backfilled grant itself.
   - **Stored field.** The entry gets the additive field `requeue_capable: true`. The entry reader accepts only a literal `true`. The
     field is absent on older entries, is not in the fingerprint, and is not in the grant object. A `--requeue-of` replacement inherits

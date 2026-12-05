@@ -93,7 +93,7 @@ if cmd == 'run':
     queued = '--queue-id' in argv
     if mode == 'claimrefused' and queued and counter('claims') == 0:
         sys.exit(77)                       # the first claim is refused (gate), the grant is kept
-    if mode == 'free' or (mode in ('queue', 'claimrefused', 'preleased') and queued):
+    if mode == 'free' or (mode in ('queue', 'claimrefused', 'preleased', 'flaky', 'scoped') and queued):
         log(event='job-start', claim=queued)
         os.execvp(job[0], job)             # like the real runner: the job replaces the runner, so its exit status is the wrapper's input
     if mode in ('queue', 'claimrefused', 'cancelled', 'preleased'):
@@ -108,6 +108,30 @@ if cmd == 'queue' and argv[1] == 'enqueue':
     print(json.dumps({'ok': True, 'id': 'q000900'}))
 elif cmd == 'queue' and argv[1] == 'status':
     n = counter('polls')
+    if mode == 'flaky':
+        # every kind of poll that says nothing about the entry, then a healthy answer, then GRANTED
+        bad = [lambda: sys.exit(1), lambda: print('garbage'), lambda: print('{"entries": [{"id"'),
+               lambda: print(json.dumps({'entries': [], 'problems': ['queue-entry-unreadable: q000900.json: boom'], 'readable': True})),
+               lambda: print(json.dumps({'entries': [], 'problems': ['queue-unreadable: x'], 'readable': False})),
+               lambda: print(json.dumps({'ok': True}))]
+        if n < len(bad):
+            bad[n]()
+            sys.exit(0)
+        print(json.dumps({'entries': [{'id': 'q000900', 'state': 'GRANTED' if n >= len(bad) + 1 else 'QUEUED'}], 'readable': True}))
+        sys.exit(0)
+    if mode == 'statusdown':
+        sys.exit(1)
+    if mode == 'absent':
+        print(json.dumps({'entries': [], 'problems': [], 'readable': True}))
+        sys.exit(0)
+    if mode == 'scoped':
+        # a runner that supports `status --id` (QUEUE_STATUS_SCOPED): answers only for the entry asked about
+        if '--id' not in argv:
+            print(json.dumps({'entries': [{'id': 'q000111', 'state': 'QUEUED'}] * 3000}))
+            sys.exit(0)
+        print(json.dumps({'entries': [{'id': argv[argv.index('--id') + 1], 'state': 'GRANTED' if n >= 1 else 'QUEUED'}], 'readable': True,
+                          'found': True, 'scoped': argv[argv.index('--id') + 1]}))
+        sys.exit(0)
     state = 'GRANTED' if mode in ('queue', 'claimrefused', 'preleased') and n >= 2 else ('CANCELLED' if mode == 'cancelled' else 'QUEUED')
     print(json.dumps({'entries': [{'id': 'q000900', 'state': state}]}))
 '''
@@ -273,6 +297,43 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(code, hr.REFUSED_EXIT)
         self.assertEqual(self.ran(), 0)
         self.assertIn('CANCELLED', err)
+
+    def test_failed_or_unreadable_status_polls_are_retried_and_a_healthy_entry_is_never_cancelled(self):
+        self.mode('flaky')
+        code, err = self.invoke()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.ran(), 1)
+        self.assertEqual(self.argvs('queue', 'cancel'), [])
+        self.assertIn('unavailable', err)
+        self.assertNotIn('missing', err)
+
+    def test_status_that_stays_unavailable_ends_the_wait_after_the_bound_without_starting_the_job(self):
+        self.mode('statusdown')
+        code, err = self.invoke()
+        self.assertEqual(code, hr.REFUSED_EXIT)
+        self.assertEqual(self.ran(), 0)
+        self.assertEqual(len(self.argvs('queue', 'status')), hr.UNKNOWN_MAX + 1)
+        self.assertIn('unavailable on', err)
+        self.assertEqual(len(self.argvs('queue', 'cancel')), 1)        # nothing started: the entry is cancelled, as before
+
+    def test_an_entry_absent_from_a_readable_listing_is_confirmed_before_it_is_called_missing(self):
+        self.mode('absent')
+        code, err = self.invoke()
+        self.assertEqual(code, hr.REFUSED_EXIT)
+        self.assertEqual(len(self.argvs('queue', 'status')), hr.ABSENT_CONFIRMS)
+        self.assertIn('missing', err)
+        self.assertEqual(self.ran(), 0)
+
+    def test_a_runner_with_scoped_status_is_asked_for_the_one_entry_never_the_whole_listing(self):
+        (self.dir / 'runner').write_text(FAKE_RUNNER + '\n# QUEUE_STATUS_SCOPED\n')
+        self.mode('scoped')
+        code, err = self.invoke()
+        self.assertEqual(code, 0)
+        statuses = self.argvs('queue', 'status')
+        self.assertTrue(statuses and all(a[-2:] == ['--id', 'q000900'] for a in statuses))
+
+    def test_the_checkouts_own_runner_offers_scoped_status(self):
+        self.assertTrue(hr._scoped_supported({}))
 
     def test_a_revoked_backfill_grant_is_requeued_once_and_the_job_runs_when_the_replacement_is_granted(self):
         self.mode('revoked')

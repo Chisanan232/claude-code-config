@@ -750,6 +750,55 @@ class ReviewRegressions(QueueBase):
         self.assertEqual(out['entries'], [])
         self.assertTrue(out['problems'])
 
+    def test_a_scoped_status_reads_one_entry_and_tells_found_from_absent_from_unreadable(self):
+        first = self.enqueue()['id']
+        self.enqueue('HORO-2071', session_id='ffffffff-aaaa-bbbb-cccc-000000000000')
+        one = da.queue_status(self.path, now=self.now, qid=first)
+        self.assertEqual([e['id'] for e in one['entries']], [first])
+        self.assertTrue(one['readable'] and one['found'])
+        self.assertNotIn(SECRET_ARG, json.dumps(one))
+        gone = da.queue_status(self.path, now=self.now, qid='q999999')
+        self.assertEqual((gone['entries'], gone['readable'], gone['found']), ([], True, False))
+        bad = da.queue_status(self.path, now=self.now, qid='../x')
+        self.assertFalse(bad['readable'])
+        (self.path.parent / 'queue' / (first + '.json')).write_text('{"truncated": ')
+        broken = da.queue_status(self.path, now=self.now, qid=first)
+        self.assertEqual(broken['entries'], [])
+        self.assertFalse(broken['readable'])
+        self.assertTrue(any(first + '.json' in p for p in broken['problems']))      # present but unreadable, never "absent"
+        listing = da.queue_status(self.path, now=self.now)
+        self.assertTrue(listing['readable'])
+        self.assertTrue(any(first + '.json' in p for p in listing['problems']))
+
+    def test_a_scoped_status_of_a_dangling_symlink_entry_is_unreadable_not_absent(self):
+        first = self.enqueue()['id']
+        entry = self.path.parent / 'queue' / (first + '.json')
+        entry.unlink()
+        os.symlink(self.path.parent / 'nowhere.json', entry)
+        out = da.queue_status(self.path, now=self.now, qid=first)
+        self.assertFalse(out['readable'])
+        self.assertNotEqual(out.get('found'), False)
+        self.assertTrue(any(first + '.json' in p for p in out['problems']))
+
+    def test_a_scoped_status_in_an_unsearchable_queue_dir_is_unreadable_not_absent(self):
+        first = self.enqueue()['id']
+        queue = self.path.parent / 'queue'
+        queue.chmod(0)
+        self.addCleanup(queue.chmod, 0o700)
+        out = da.queue_status(self.path, now=self.now, qid=first)
+        self.assertFalse(out['readable'])
+        self.assertNotEqual(out.get('found'), False)
+
+    def test_the_full_listing_of_an_unreadable_queue_is_marked_unreadable(self):
+        self.enqueue()
+        queue = self.path.parent / 'queue'
+        moved = self.path.parent / 'queue-real'
+        queue.rename(moved)
+        os.symlink(moved, queue)
+        out = da.queue_status(self.path, now=self.now)
+        self.assertFalse(out['readable'])
+        self.assertFalse(da.queue_status(self.path, now=self.now, qid='q000001')['readable'])
+
     def test_handoff_of_an_entry_that_declares_only_a_class_is_built_without_an_estimate(self):
         entry = {'harness': 'claude', 'worktree': '/w', 'session_id': 's', 'id': 'q1', 'label': 'l', 'bytes': GIB, 'class': 'remote'}
         claim = da._handoff(entry)['claim']
@@ -907,6 +956,16 @@ class Cli(QueueBase):
         with contextlib.redirect_stdout(out), unittest.mock.patch.object(da, '_memory_precondition', lambda: self.memory):
             rc = da.run(list(argv), state_path=self.path, free_fn=lambda: 400 * GIB)
         return rc, out.getvalue()
+
+    def test_the_status_command_accepts_id_and_the_runner_advertises_it(self):
+        qid = json.loads(self.run_cli('queue', 'enqueue', '--label', 'nda-horo-2070', '--ticket', 'HORO-2070', '--repo', 'horonom/nda',
+                                      '--worktree', str(self.worktree), '--harness', 'codex',
+                                      '--session-id', '0b1d2e3f-aaaa-bbbb-cccc-1234567890ab', '--bytes', str(20 * GIB), '--', 'cargo', 'test')[1])['id']
+        rc, out = self.run_cli('queue', 'status', '--json', '--id', qid)
+        status = json.loads(out)
+        self.assertEqual((rc, status['found'], [e['id'] for e in status['entries']]), (0, True, [qid]))
+        self.assertTrue(da.QUEUE_STATUS_SCOPED)
+        self.assertIn(b'QUEUE_STATUS_SCOPED', open(da.__file__, 'rb').read())
 
     def test_queue_commands_round_trip_and_status_prints_handoff_without_running_it(self):
         rc, out = self.run_cli('queue', 'enqueue', '--label', 'nda-horo-2070', '--ticket', 'HORO-2070', '--repo', 'horonom/nda',
