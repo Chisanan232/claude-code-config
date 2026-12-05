@@ -1244,9 +1244,10 @@ class AdaptiveAdmission(unittest.TestCase):
     """Adaptive modes replaying the measured 16 GiB / 12-core host data (docs/RESOURCE-ADMISSION.md, Host calibration)."""
     HOST = dict(cpus=12, swap={"total": 7 * GIB, "used": 6 * GIB, "free": 1 * GIB}, disk=112 * GIB)
 
-    def check(self, astate=None, now=1000.0, levels=((990.0, 1), (1000.0, 1)), critical=False, lane_cap=2, workloads=None, **kw):
+    def check(self, astate=None, now=1000.0, levels=((990.0, 1), (1000.0, 1)), critical=False, lane_cap=2, workloads=None, sched_lag_ms=None, **kw):
         host = dict(self.HOST, **kw)
         m = metrics(level=levels[-1][1] if levels else 1, **host)
+        m["sched_lag_ms"] = sched_lag_ms
         m["lane_cap"] = lane_cap
         if workloads is not None:
             m["heavy_workloads"] = workloads
@@ -1427,6 +1428,37 @@ class AdaptiveAdmission(unittest.TestCase):
         self.assertEqual(ma.enforce_choice({ma.ENFORCE_ENV: "adaptive"}), "adaptive")
         for junk in ("ADAPTIVE", "1", "true", "shadow", " adaptive"):
             self.assertEqual(ma.enforce_choice({ma.ENFORCE_ENV: junk}), "old")
+
+
+class ResponsivenessProbe(unittest.TestCase):
+    """Scheduler-lag signal, plus the symptom reported on the 16 GiB host: swap I/O 198.5 MiB/s with load/core 0.8 and compressor 7%."""
+
+    HOST = AdaptiveAdmission.HOST
+    check = AdaptiveAdmission.check
+
+    def test_reported_symptom_admits_one_task_in_adaptive_mode(self):
+        v, _ = self.check(io=198.5, load=0.8 * 12, compressor=0.07)
+        self.assertEqual((v["mode"], v["admit"]), ("constrained", True), v["reasons"])
+        self.assertEqual(v["concurrency_hint"]["heavy_tasks_at_once"], 1)
+        busy, _ = self.check(io=198.5, load=0.8 * 12, compressor=0.07, workloads=[{"idle": False}])
+        self.assertFalse(busy["admit"])
+
+    def test_lag_raises_but_never_lowers_the_mode(self):
+        base = dict(io=198.5, load=9.6, compressor=0.07)
+        for lag, mode in ((5.0, "constrained"), (60.0, "constrained"), (300.0, "high-pressure"), (1500.0, "critical")):
+            v, _ = self.check(sched_lag_ms=lag, critical=True, **base)
+            self.assertEqual(v["mode"], mode, lag)
+        v, _ = self.check(sched_lag_ms=1.0, levels=((990.0, 4), (1000.0, 4)), load=3.0)
+        self.assertNotEqual(v["mode"], "normal", "a fast probe never overrides a pressure signal")
+        v, _ = self.check(sched_lag_ms=None, **base)
+        self.assertEqual(v["mode"], "constrained", "an unavailable probe contributes nothing")
+
+    def test_probe_measures_overshoot_and_survives_failure(self):
+        ticks = iter(x for i in range(12) for x in (i, i + 0.01 + (0.4 if i == 11 else 0.001)))
+        self.assertGreaterEqual(ma.sched_lag_probe(sleep=lambda s: None, clock=lambda: next(ticks)), 0.0)
+        def boom(_):
+            raise OSError("no")
+        self.assertIsNone(ma.sched_lag_probe(sleep=boom))
 
 
 class AdaptiveWiring(unittest.TestCase):
