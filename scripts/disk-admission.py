@@ -2489,16 +2489,22 @@ def _queue_status_one(state_path, qid, now):
     if not isinstance(qid, str) or not QUEUE_ID_RE.fullmatch(qid):
         return {'entries': [], 'problems': ['bad-queue-id'], 'readable': False, 'scoped': str(qid)[:40]}
     out = {'scoped': qid}
+    absent = dict(out, entries=[], problems=[], readable=True, found=False)
     try:
         directory = queue_dir(state_path)
-        if directory.exists():
-            _refuse_symlinks(directory / 'x')
+        try:
+            os.lstat(directory)
+        except FileNotFoundError:
+            return absent
+        _refuse_symlinks(directory / 'x')
         path = directory / (qid + '.json')
-        if not directory.exists() or not os.path.lexists(path):     # lexists: a dangling symlink is an unreadable entry, not an absent one
-            return dict(out, entries=[], problems=[], readable=True, found=False)
+        try:
+            os.lstat(path)           # only a true not-found is absence: a dangling symlink or a permission error is an unreadable entry
+        except FileNotFoundError:
+            return absent
         entry = _read_queue_entry(path)
     except FileNotFoundError:
-        return dict(out, entries=[], problems=[], readable=True, found=False)    # removed between the check and the read
+        return absent                # removed between the check and the read
     except (StateError, OSError, ValueError) as exc:
         return dict(out, entries=[], problems=['queue-entry-unreadable: %s.json: %s' % (qid, exc)], readable=False)
     item = {k: v for k, v in entry.items()}
