@@ -459,6 +459,19 @@ def main(argv=None, env=None):
                 args.bytes = floor
             if verdict.get("cargo") is False and not args.cargo_target_dir:
                 args.no_cargo_target = True
+    if args.workload_class == "light":
+        # A declared light step runs at once like an auto-classified one (docs/RESOURCE-ADMISSION.md: it never waits behind the heavy queue).
+        # The classifier still vets the declaration: a command it names heavy is refused rather than run outside admission.
+        verdict = classify_auto(args.command)
+        if verdict["weight"] == "heavy":
+            print(f"heavy-run: refusing --class light for a command the classifier names heavy ({verdict['class']}): {verdict['reason']}; "
+                  "declare that class instead.", file=sys.stderr)
+            return 64
+        try:
+            return exit_code(subprocess.call(args.command, env=env))
+        except OSError as exc:
+            print(f"heavy-run: cannot run {args.command[0]}: {exc}", file=sys.stderr)
+            return 127
     error = prepare(args, env)
     if error:
         print(f"heavy-run: {error}", file=sys.stderr)
