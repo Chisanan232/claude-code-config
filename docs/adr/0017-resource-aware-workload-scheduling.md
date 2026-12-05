@@ -734,6 +734,35 @@ through the same `_log_backfill_decision`; no admission decision reads it, and n
 
 Rollback: set `BACKFILL_HYSTERESIS = 0` (or revert the pull request).
 
+## Revision 16: adaptive heavy-work memory admission, shadow first (SPE-177 follow-up)
+
+Status: **proposed; owner approval required (thresholds); shipped in shadow, `ADMISSION_ENFORCE = "old"`, so no admission decision changes.**
+
+### Context
+
+The memory gate's constants were calibrated on a 128 GiB workstation. On the 16 GiB, 12-core laptop, idle shows pressure 1-2, swap I/O 57-223 MiB/s and
+load/core 0.2-0.35, so 82% of 587 recorded heavy checks refused, 479 at pressure 1. Controlled runs (docs/RESOURCE-ADMISSION.md, "Adaptive heavy-work admission") showed
+timeouts only at the default worker count (load 135 on 12 cores, sustained L4), not at 1, 2 or 4 workers; swap I/O and swap used were high in good and bad runs alike.
+
+### Decision
+
+1. Add four modes (normal, constrained, high-pressure, critical) computed from pressure (level 4 only when sustained: >= 3 consecutive samples or >= 15 s), load per core
+   (guard: > 3x cores while pressure >= 2), compressor ratio, and swap I/O as an informational mode input. Swap I/O alone never refuses; smoothed swap-used growth is reported only.
+2. Constrained and high-pressure admit one heavy task at a time (high-pressure only a declared-critical one) and emit a `concurrency_hint`. Modes exit one at a time after
+   3 good checks at least 30 s apart.
+3. Invariants unchanged and outside every mode: 100 GiB free-disk floor, swap-cannot-grow refusal, unreadable input fails closed, `HEAVY_LANES`/`LANE_CEILING`, the disk gate,
+   one-hour task limit, repeated-failure limits, no signalling or killing.
+4. Shadow first: the adaptive verdict is computed and logged on every heavy check beside the old one; the old rules decide. Enforcement is an owner act (constant, or the owner's own
+   `CAE_MEMORY_ADMISSION_ENFORCE=adaptive`), after about a week of shadow data.
+
+### Consequences and rollback
+
+- Until enforced: an additional state sidecar and a log file only; a failed log write never changes a verdict.
+- When enforced: ambient swap I/O stops refusing; high load or sustained pressure still does. Rollback is unsetting the variable or reverting the commit that flips the constant;
+  the layer itself reverts cleanly because the old path is untouched.
+- Open: peak RSS of child processes, Playwright chromium, vitest at 6/8 workers and build + vitest combined were not measured; "no concurrent playwright + build" is a rule, not a measurement.
+  Revision numbering assumes 16 is next; renumber on merge if another revision lands first.
+
 ## Version history
 
 | Rev | Change |
@@ -757,3 +786,4 @@ Rollback: set `BACKFILL_HYSTERESIS = 0` (or revert the pull request).
 | 13a | Lane-4 head protection (the prerequisite named in revisions 11 and 12): `_protects_head` also requires the head's own lane-4 margin (`FOURTH_LANE_MARGIN`, 200 GiB after every reservation, the candidate and the head) when the head would take lane 4 once its blockers release, via `_fourth_lane_margin_refusal`; new decision reason `head-unprotected-lane4-margin`; head protection also fails for an unstamped head that would take lane 3 or 4 while four-lane mode is on (`THIRD_LANE_ENABLED` and `FOURTH_LANE_ENABLED`), reported as `head-unprotected-lanes`, because `_lane_refusal` denies those lanes to an unstamped entry (added with the revision 14 pilot); inert while `FOURTH_LANE_ENABLED` is False (SPE-176) |
 | 14 | Fourth lane enabled as a monitored, reversible pilot on the owner's instruction (2026-11-23): `FOURTH_LANE_ENABLED = True`. The wide tier gains lane 4 only when the lane-4 gates pass: `FOURTH_LANE_MARGIN` (200 GiB) free after all reservations and the request, the 100 GiB heavy floor, exclusion keys, memory and CPU limits, `FOUR_LANE_CEILING` 4; stable stays at 3; `THIRD_LANE_ENABLED` stays the base switch; the head-protection prerequisite of revisions 11 and 12 is closed by revision 13a; rollback is reverting the one-line PR (SPE-176) |
 | 15 | Cumulative free-space-loss cap for floor-only backfill (owner decision 2026-11-24, SPE-188): behind a head that waits for free space alone, backfilled jobs may take at most `BACKFILL_LOSS_CAP` (20 GiB) of usable space, counted from a persisted per-head baseline (`queue/backfill-baseline.json`: head id, free - reserved at the first floor-blocked pass, first-seen time); loss is measured against current free space with a candidate's declared bytes counted as kept, so cleaning jobs are unaffected and reclaimed space restores headroom; the floor, the 4 GiB hysteresis, `BACKFILL_MAX` and the exclusion-key path are unchanged; claim time applies the same cap; new decision reason `cumulative-loss-cap`; only tightens; rollback is reverting the pull request. Measured before the decision: with a 40 GiB head 5 GiB short, retained-output streams widened its shortfall to 25-36 GiB while the floor was never breached (SPE-188) |
+| 16 | Adaptive heavy-work admission in shadow (`ADMISSION_ENFORCE = "old"`): modes normal/constrained/high-pressure/critical, level-4 run qualifier, load early guard, swap I/O informational only, `concurrency_hint`, one-mode-at-a-time hysteresis, `shadow.jsonl`; hard protections, lane caps and disk gate unchanged; enforcement is an owner decision; rollback unsets the variable or reverts one commit |
