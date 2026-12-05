@@ -770,6 +770,16 @@ class ReviewRegressions(QueueBase):
         self.assertTrue(listing['readable'])
         self.assertTrue(any(first + '.json' in p for p in listing['problems']))
 
+    def test_a_scoped_status_of_a_dangling_symlink_entry_is_unreadable_not_absent(self):
+        first = self.enqueue()['id']
+        entry = self.path.parent / 'queue' / (first + '.json')
+        entry.unlink()
+        os.symlink(self.path.parent / 'nowhere.json', entry)
+        out = da.queue_status(self.path, now=self.now, qid=first)
+        self.assertFalse(out['readable'])
+        self.assertNotEqual(out.get('found'), False)
+        self.assertTrue(any(first + '.json' in p for p in out['problems']))
+
     def test_the_full_listing_of_an_unreadable_queue_is_marked_unreadable(self):
         self.enqueue()
         queue = self.path.parent / 'queue'
