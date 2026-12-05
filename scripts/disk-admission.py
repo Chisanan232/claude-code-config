@@ -1487,6 +1487,7 @@ HARNESSES = ('claude', 'codex')
 TICKET_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}')
 SESSION_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{7,63}')
 QUEUE_ID_RE = re.compile(r'q[0-9]{6}')
+QUEUE_STATUS_SCOPED = True   # `queue status --json --id QID` reads one entry; scripts/heavy-run probes for this name as text
 RECEIPT_ROTATE_BYTES = 1024 * 1024
 
 
@@ -2460,20 +2461,50 @@ def _handoff(entry):
     return {'resume': resume, 'claim': claim}
 
 
-def queue_status(state_path, now=None):
-    """Read-only: entries (no argv, digest only) with handoff text for granted ones. Writes and deletes nothing."""
+def queue_status(state_path, now=None, qid=None):
+    """Read-only: entries (no argv, digest only) with handoff text for granted ones. Writes and deletes nothing.
+
+    `readable` says whether the answer can be trusted to list every entry: False when the queue directory or (scoped) the one entry file
+    could not be read. A caller must never treat an entry that is absent from an unreadable answer as gone, and an entry named in
+    `problems` (queue-entry-unreadable) is present but momentarily unreadable, not missing. With `qid` only that entry's own file is read
+    (never the whole historical listing); `found` is then True or False for a readable answer."""
     now = now or datetime.now(timezone.utc)
+    if qid is not None:
+        return _queue_status_one(state_path, qid, now)
     try:
         entries, problems = _queue_entries(state_path)
     except (StateError, OSError) as exc:
-        return {'entries': [], 'problems': ['queue-unreadable: %s' % exc]}
+        return {'entries': [], 'problems': ['queue-unreadable: %s' % exc], 'readable': False}
     shown = []
     for entry in entries:
         item = {k: v for k, v in entry.items()}
         if entry['state'] == 'GRANTED' and not _entry_lapsed(entry, now):
             item['handoff'] = _handoff(entry)
         shown.append(item)
-    return {'entries': shown, 'problems': problems}
+    return {'entries': shown, 'problems': problems, 'readable': True}
+
+
+def _queue_status_one(state_path, qid, now):
+    """The scoped form of queue_status: one entry, read straight from its own file."""
+    if not isinstance(qid, str) or not QUEUE_ID_RE.fullmatch(qid):
+        return {'entries': [], 'problems': ['bad-queue-id'], 'readable': False, 'scoped': str(qid)[:40]}
+    out = {'scoped': qid}
+    try:
+        directory = queue_dir(state_path)
+        if directory.exists():
+            _refuse_symlinks(directory / 'x')
+        path = directory / (qid + '.json')
+        if not directory.exists() or not path.exists():
+            return dict(out, entries=[], problems=[], readable=True, found=False)
+        entry = _read_queue_entry(path)
+    except FileNotFoundError:
+        return dict(out, entries=[], problems=[], readable=True, found=False)    # removed between the check and the read
+    except (StateError, OSError, ValueError) as exc:
+        return dict(out, entries=[], problems=['queue-entry-unreadable: %s.json: %s' % (qid, exc)], readable=False)
+    item = {k: v for k, v in entry.items()}
+    if entry['state'] == 'GRANTED' and not _entry_lapsed(entry, now):
+        item['handoff'] = _handoff(entry)
+    return dict(out, entries=[item], problems=[], readable=True, found=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -4194,6 +4225,8 @@ def build_parser():
     adv.add_argument('--grant-s', type=int, default=QUEUE_GRANT_S, dest='grant_s')
     qst = qcmds.add_parser('status', allow_abbrev=False, help='read-only listing with the handoff commands')
     qst.add_argument('--json', action='store_true', required=True)
+    qst.add_argument('--id', dest='qid', default=None,
+                     help='read only this entry (its own file), not the whole queue listing; a waiter polls with it')
     clm = qcmds.add_parser('claim', allow_abbrev=False, help='claim a granted entry for a supervising --pid; does not exec')
     clm.add_argument('--id', required=True, dest='qid')
     clm.add_argument('--label', required=True)
@@ -4300,7 +4333,7 @@ def _queue_cli(args, state_path, free_fn, host_fn=None):
     elif command == 'release':
         out = queue_release(state_path, args.qid, session_id=args.session_id, confirm_ended=args.confirm_ended)
     else:
-        out = dict(queue_status(state_path), ok=True)
+        out = dict(queue_status(state_path, qid=args.qid), ok=True)
     print(json.dumps(out, sort_keys=True))
     return 0 if out.get('ok') else REFUSED_EXIT
 
