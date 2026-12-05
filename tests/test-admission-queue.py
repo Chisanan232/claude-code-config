@@ -780,6 +780,15 @@ class ReviewRegressions(QueueBase):
         self.assertNotEqual(out.get('found'), False)
         self.assertTrue(any(first + '.json' in p for p in out['problems']))
 
+    def test_a_scoped_status_in_an_unsearchable_queue_dir_is_unreadable_not_absent(self):
+        first = self.enqueue()['id']
+        queue = self.path.parent / 'queue'
+        queue.chmod(0)
+        self.addCleanup(queue.chmod, 0o700)
+        out = da.queue_status(self.path, now=self.now, qid=first)
+        self.assertFalse(out['readable'])
+        self.assertNotEqual(out.get('found'), False)
+
     def test_the_full_listing_of_an_unreadable_queue_is_marked_unreadable(self):
         self.enqueue()
         queue = self.path.parent / 'queue'
