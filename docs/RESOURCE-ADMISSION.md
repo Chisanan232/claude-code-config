@@ -26,6 +26,8 @@ The script runs from the coding-agent-environment checkout; it is not installed 
 
 ## 2. Why "swap used" is not a gate
 
+Historical calibration (128 GiB / 1.8 TiB workstation). The 16 GiB laptop is calibrated separately in "Adaptive heavy-work admission" at the end of this file; this table is kept as the record the section 3 constants came from.
+
 Evidence from one workstation (128 GiB RAM, Data volume 1.8 TiB), 2026-10-19:
 
 | Moment | Pressure | Swap used / total | Swap I/O | Compressor | Load per core | Free disk | Reading |
@@ -38,6 +40,8 @@ and says nothing about whether the first row was thrashing. Pressure level, swap
 Swap-free is kept only as a warning and, combined with a nearly full disk, as the "swap cannot grow" refusal below.
 
 ## 3. Proposed thresholds and hysteresis (owner approval required before any gate adopts them)
+
+> The constants below are the 128 GiB workstation values and are what still decides today (`ADMISSION_ENFORCE = "old"`). On a 16 GiB host they refuse on swap I/O alone while idle; see the adaptive section.
 
 All values are constants at the top of `scripts/memory-admission.py`. They are conservative measurements, not a tuned model.
 
@@ -753,3 +757,69 @@ owner-run step. A grant is not a start: only a claim, a release or CPU growth of
   default, the policy is disabled, and neither function is used by the code above. Enabling it needs separate owner approval.
 
 `default_env` alone still leaves the owner-execution, registry, executable and workload readers uninspectable, so without the monitor's bindings nothing is abandoned or obsolete.
+
+## Adaptive heavy-work admission (shadow; ADR 0017 revision 16)
+
+**Status: computed and logged beside the existing verdict on every `check --weight heavy`; it decides nothing until the owner enforces it.**
+Thresholds need owner approval (ADR 0017); the author of this change does not merge it.
+
+### Why: host-specific calibration (MacBookPro15,1, i7-8850H, 12 logical cores, 16 GiB, swap cap 7 GiB, Darwin 24.6, 113 GiB free)
+
+All figures measured 2026-12-05 on that host (investigation record, Stage 1 and Stage 2; one run each, other sessions' Playwright, Chrome and
+Docker running throughout, no process killed, no Jetsam/OOM).
+
+| Observation | Value | Reading |
+|---|---|---|
+| Idle, 180 s (stage 1) | pressure L1 x20, L2 x7, L4 x2 (single samples, back to L2 within ~6 s); swap I/O avg ~101 MiB/s (57-223); swap used 5.5-6.9 of 7 GiB, +-1.2 GB between adjacent samples; compressor 6-7%; load/core 0.2-0.35 | The old rules (swap I/O >= 16 MiB/s, pressure 1 only) refuse an idle host. A strict "abort on level 4" would have aborted an idle run. |
+| Decision history, 587 heavy checks | 484 REFUSE (82%), 479 of them at pressure 1; compressor <= 11%; load/core almost always < 1; median swap I/O 10.8 MiB/s | The refusals were ambient swap I/O, not stress. |
+| `vitest --maxWorkers=1` | 87.4 s, 4467 passed, 0 timeouts, swap +27 MB, L1 only | Fine under the old "REFUSE" verdict. |
+| `vitest --maxWorkers=2` | 97.4 s, 4467 passed, 0 timeouts, net swap +165 MB, L1 x14 | Fine. |
+| `vitest --maxWorkers=4` | 39.1 s, 4467 passed, net swap -228 MB, L1 x7 | Fine; about cores/3. |
+| `vitest` default workers (11) | aborted at ~60 s; L1 x2, L2 x2, **L4 x3** (t = 34, 48, 59 s); 13 slow-test timeouts; load 5 -> 135 on 12 cores; compressor 405k -> 739k pages | Distinguished by its own load and a sustained L4, not by swap I/O or swap used (both high in good runs too). |
+| `pnpm run build` (wxt build + check-built) | 19.0 s, L2 x3, L1 x1, net swap +109 MB | Light; serial. |
+
+Consequences: swap I/O and swap used are not predictive here, so neither refuses; level 4 needs a duration or run-length qualifier; load is the
+signal that separated the bad run; reducing worker concurrency (not refusing) is the lever for flaky timeouts. Not measured: Playwright
+chromium, vitest at 6/8 workers, build combined with vitest (so "no concurrent playwright + build" is a rule, not a measurement).
+
+### Modes
+
+`adaptive_decide()` in `scripts/memory-admission.py` classifies every heavy check into one of four modes. The hard protections are evaluated
+first and are not in any table.
+
+| Mode | Entered when (any) | Admits | Hints |
+|---|---|---|---|
+| normal | none of the below | any heavy task, up to the existing lane cap (the disk gate still enforces its own) | none |
+| constrained | pressure >= 2; one L4 sample (blip); swap I/O >= 16 MiB/s (informational only); compressor >= 20%; load/core >= 1.0 | one heavy task at a time | yes |
+| high-pressure | at pressure >= 2: compressor >= 30% or load/core >= 2.0; load/core >= 4.0 at any level; L4 in 2 consecutive samples (not yet sustained) | only a task declared critical (`check --critical`), one at a time | yes, vitest workers <= 2 |
+| critical | **sustained** L4 (>= 3 consecutive samples, or >= 15 s of consecutive L4); load/core > 3.0 while pressure >= 2 | nothing | n/a |
+
+Escalation is immediate and may skip modes. Leaving a mode takes `EXIT_SAMPLES` (3) good checks at least `MIN_SPACING` (30 s) apart and moves
+down **one mode at a time**; a check that is not lower than the current mode resets the count. An L4 sighting older than 60 s does not join a
+new run. All mode tables are `MODE_ENTER` and constants at the top of the script.
+
+Hard protections (independent of mode, not tunable by any table, flag or variable): free disk below 100 GiB; swap nearly full and unable to grow;
+any unreadable or out-of-range input (pressure, swap I/O, compressor, load, process list, swap usage, free disk) fails closed; an unreadable
+or corrupt adaptive state refuses that check; the one-hour task limit and repeated-failure limits live in the callers and are unchanged; `HEAVY_LANES`
+and the disk-admission gate are untouched and still run after the memory verdict. Nothing is ever signalled, killed or deleted.
+
+Smoothed swap-used growth (mean of the newest two readings against the oldest two, over at least 60 s) is reported as `swap_growth_mib_min` and
+a warning above 1 GiB/min. It is a backstop report only and never admits or refuses.
+
+### `concurrency_hint`
+
+In constrained and high-pressure the verdict carries `concurrency_hint`: `vitest_max_workers` = `min(4, cores // 3)` (4 on this 12-core host; 2 in
+high-pressure; never the default `cores - 1`), `node_options` `--max-old-space-size=2048`, `nice` `nice -n 10`, `taskpolicy` `taskpolicy -b`,
+`pnpm_workspace_concurrency` 1, `heavy_tasks_at_once` 1, and "playwright and build never run at the same time". Hints are advice for the caller; nothing enforces them.
+
+### Shadow-first operation, enforcement and rollback
+
+- Default: `ADMISSION_ENFORCE = "old"`. The old verdict decides; the adaptive verdict is printed (`shadow adaptive: ...`), included in `--json` under `adaptive`
+  (with `old` and `policy`), and appended as one JSON line to `~/.cache/coding-agent-environment/memory-admission/shadow.jsonl` (0600, rotated once at 1 MiB, best effort).
+- State: the adaptive sub-state is `<state>.adaptive`, a sidecar, so a checkout without this layer cannot erase it by rewriting the latch file.
+- Review after a week of shadow data: compare `old.admit` with `adaptive.admit` and `adaptive.mode` per line; confirm no admitted line coincided with a sustained
+  L4 or load > 3x cores, and count the refusals the old rules made at ambient swap I/O.
+- Enforce (owner only): set `ADMISSION_ENFORCE = "adaptive"` in a reviewed commit, or export `CAE_MEMORY_ADMISSION_ENFORCE=adaptive` in the owner's own environment. Only the exact
+  value `adaptive` enables it. An agent must never set the variable or edit the constant; the variable cannot relax any hard protection, only select which memory rules decide. The
+  environment cannot prove who set it, so a stricter control (for example a managed-settings entry) is an owner decision outside this change.
+- Rollback: unset the variable or revert the one commit that flips the constant. To retire the layer, revert the adaptive commits; the old code path is untouched.
