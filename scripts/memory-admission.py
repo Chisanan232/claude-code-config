@@ -86,6 +86,10 @@ MODES = ("normal", "constrained", "high-pressure", "critical")
 MODE_ENTER = {"constrained": {"swap_io_mib_s": 16.0, "compressor_ratio": 0.20, "load_per_core": 1.0},
               "high-pressure": {"compressor_ratio": 0.30, "load_per_core": 2.0},   # each needs pressure >= 2
               "critical": {"load_per_core": 3.0}}                                  # early guard: load > 3x cores while pressure >= 2
+# Responsiveness probe: scheduler overshoot (ms) of short sleeps. Escalate-only: a slow probe can raise the mode, a fast one never lowers it or
+# overrides a pressure/load signal; an unavailable probe contributes nothing. Thresholds are proposals pending owner approval (ADR 0017 rev 16).
+LAG_PROBE_SAMPLES, LAG_PROBE_SLEEP = 12, 0.01
+LAG_MS = {"constrained": 50.0, "high-pressure": 250.0, "critical": 1000.0}
 L4_MIN_SAMPLES = 3         # level 4 is sustained after this many consecutive samples ...
 L4_MIN_SECONDS = 15.0      # ... or when it has lasted this long (cadence-independent)
 L4_STALE = 60.0            # an older level-4 sighting does not join a new run
@@ -698,13 +702,32 @@ def smoothed_swap_growth(a, m, now):
     return (sum(e[1] for e in last) / 2 - sum(e[1] for e in first) / 2) / MIB / (dt / 60)
 
 
+def sched_lag_probe(sleep=time.sleep, clock=time.monotonic, n=LAG_PROBE_SAMPLES):
+    """p90 scheduler overshoot in ms of n short sleeps (about n * 10 ms): a direct measure of whether the host is responsive, which swap I/O
+    history is not. None if the probe cannot run."""
+    try:
+        over = []
+        for _ in range(n):
+            t = clock()
+            sleep(LAG_PROBE_SLEEP)
+            over.append(max(0.0, (clock() - t - LAG_PROBE_SLEEP) * 1000))
+        over.sort()
+        return over[min(len(over) - 1, int(len(over) * 0.9))]
+    except (OSError, ValueError):
+        return None
+
+
 def classify_mode(m, l4_sustained, l4_count):
     """(target mode, why) from the readable signals alone, before hysteresis. Unreadable signals are skipped here and fail closed in
     adaptive_hard_reasons()."""
     lvl, io, cr, lpc = m.get("pressure_level"), m.get("swap_io_mib_s"), m.get("compressor_ratio"), m.get("load_per_core")
     warn = lvl in VALID_LEVELS and lvl >= PRESSURE_WARN
+    lag = m.get("sched_lag_ms")
+    lag = lag if _num(lag) else None
     if l4_sustained:
         return "critical", [f"memory pressure level 4 sustained ({l4_count} consecutive samples)"]
+    if lag is not None and lag >= LAG_MS["critical"]:
+        return "critical", [f"scheduler lag {lag:.0f} ms >= {LAG_MS['critical']:g} ms: host unresponsive"]
     if warn and lpc is not None and lpc > MODE_ENTER["critical"]["load_per_core"]:
         return "critical", [f"load per core {lpc:.1f} > {MODE_ENTER['critical']['load_per_core']:g} while pressure level {lvl}"]
     hp, why = MODE_ENTER["high-pressure"], []
@@ -714,6 +737,8 @@ def classify_mode(m, l4_sustained, l4_count):
         why.append(f"load per core {lpc:.1f} >= {hp['load_per_core']:g} at pressure level {lvl}")
     if lpc is not None and lpc >= ENTER["load_per_core_heavy"]:
         why.append(f"load per core {lpc:.1f} >= {ENTER['load_per_core_heavy']:g} (the old refusal bound, at any pressure level)")
+    if lag is not None and lag >= LAG_MS["high-pressure"]:
+        why.append(f"scheduler lag {lag:.0f} ms >= {LAG_MS['high-pressure']:g} ms (host sluggish)")
     if l4_count >= 2:
         why.append(f"memory pressure level 4 seen in {l4_count} consecutive samples (not yet sustained)")
     if why:
@@ -721,6 +746,8 @@ def classify_mode(m, l4_sustained, l4_count):
     c, why = MODE_ENTER["constrained"], []
     if warn:
         why.append(f"memory pressure level {lvl}")
+    if lag is not None and lag >= LAG_MS["constrained"]:
+        why.append(f"scheduler lag {lag:.0f} ms >= {LAG_MS['constrained']:g} ms")
     if l4_count == 1:
         why.append("one level-4 sample (blip, not sustained)")
     if io is not None and io >= c["swap_io_mib_s"]:
@@ -1018,6 +1045,7 @@ def assess(weight, window, state_path, memory_only, deps, critical=False):
     if weight == "heavy":
         m["owned"] = deps["owned"](state_path) if deps.get("owned") else read_owned(state_path)
         m["lane_cap"] = deps["lane_cap"]() if deps.get("lane_cap") else read_lane_cap()
+        m["sched_lag_ms"] = deps["probe"]() if deps.get("probe") else None
         try:
             with deps["lock"](state_path):
                 state, problem = load_state(state_path)
@@ -1057,6 +1085,7 @@ def assess(weight, window, state_path, memory_only, deps, critical=False):
         verdict, _ = decide(weight, m, None, deps["now"]())
     verdict["idle_orphans"] = [{k: r.get(k) for k in ("pid", "comm", "age_s", "cwd")} for r in m.get("idle_procs") or []]
     verdict["memory"] = {k: m[k] for k in ("pressure_level", "swap_io_mib_s", "compressor_ratio", "load_per_core", "disk_free")}
+    verdict["memory"]["sched_lag_ms"] = m.get("sched_lag_ms")
     verdict["memory"]["swap_used_fraction"] = (m["swap"]["used"] / m["swap"]["total"]) if m.get("swap") and m["swap"]["total"] else None
     if not memory_only and weight:
         ok, msg = deps["disk"](weight)
@@ -1073,7 +1102,7 @@ def assess(weight, window, state_path, memory_only, deps, critical=False):
 
 
 def main(argv=None, deps=None):
-    d = {"sample": take_sample, "sleep": time.sleep, "now": time.time, "disk": disk_gate, "lock": state_lock}
+    d = {"sample": take_sample, "sleep": time.sleep, "now": time.time, "disk": disk_gate, "lock": state_lock, "probe": sched_lag_probe}
     d.update(deps or {})
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
