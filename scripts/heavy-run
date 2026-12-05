@@ -459,6 +459,15 @@ def main(argv=None, env=None):
                 args.bytes = floor
             if verdict.get("cargo") is False and not args.cargo_target_dir:
                 args.no_cargo_target = True
+    if args.workload_class == "light" and classify_auto(args.command)["weight"] == "light":
+        # A declared light step the classifier itself recognises as light runs at once and never waits behind a blocked heavy head
+        # (docs/RESOURCE-ADMISSION.md). Anything else the classifier cannot vouch for (heavy or unknown, e.g. a wrapper script) keeps
+        # the declared class and goes through admission unchanged: a self-declared "light" never lets an unvetted step skip it.
+        try:
+            return exit_code(subprocess.call(args.command, env=env))
+        except OSError as exc:
+            print(f"heavy-run: cannot run {args.command[0]}: {exc}", file=sys.stderr)
+            return 127
     error = prepare(args, env)
     if error:
         print(f"heavy-run: {error}", file=sys.stderr)
