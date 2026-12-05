@@ -2494,7 +2494,7 @@ def _queue_status_one(state_path, qid, now):
         if directory.exists():
             _refuse_symlinks(directory / 'x')
         path = directory / (qid + '.json')
-        if not directory.exists() or not path.exists():
+        if not directory.exists() or not os.path.lexists(path):     # lexists: a dangling symlink is an unreadable entry, not an absent one
             return dict(out, entries=[], problems=[], readable=True, found=False)
         entry = _read_queue_entry(path)
     except FileNotFoundError:
