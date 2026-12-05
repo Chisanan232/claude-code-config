@@ -806,6 +806,13 @@ and the disk-admission gate are untouched and still run after the memory verdict
 Smoothed swap-used growth (mean of the newest two readings against the oldest two, over at least 60 s) is reported as `swap_growth_mib_min` and
 a warning above 1 GiB/min. It is a backstop report only and never admits or refuses.
 
+### Responsiveness probe
+
+Each heavy check runs `sched_lag_probe()` (12 sleeps of 10 ms, about 0.12 s) and records the p90 scheduler overshoot as `memory.sched_lag_ms` in the verdict and `shadow.jsonl`. It is
+**escalate-only**: lag >= 50 ms picks constrained, >= 250 ms high-pressure, >= 1000 ms critical (`LAG_MS`, proposed values pending owner approval and a week of shadow data). A fast
+probe never lowers a mode or overrides pressure, load or the hard protections, and an unavailable probe contributes nothing. Measured 2026-12-05 on the 16 GiB host while pressure was
+level 4 and swap I/O 336 MiB/s: p90 overshoot 4.6-5.0 ms (so the host was still responsive; the pressure signal, not the probe, refused).
+
 ### `concurrency_hint`
 
 In constrained and high-pressure the verdict carries `concurrency_hint`: `vitest_max_workers` = `min(4, cores // 3)` (4 on this 12-core host; 2 in
