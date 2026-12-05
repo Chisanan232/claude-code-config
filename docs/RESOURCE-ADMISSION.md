@@ -282,6 +282,7 @@ class left pytest gates charged the whole host):
 - An omitted `--class` is classified like `--class auto` (light runs at once, heavy takes its class and a raised `--bytes`); only a
   command the classifier cannot name stays classless with the warning. `bash -c 'cd DIR && export PYTHONPATH=...; uvx --from
   pytest==X pytest ... > LOG 2>&1; echo "exit=$?" >> LOG'` is read in that exact shape; pipes, substitutions and subshells are unknown.
+- `heavy-run --class light` runs a command the classifier itself recognises as light at once, never queueing it (a light step must not wait behind a blocked heavy head, HORO-2679). A declared light step the classifier names heavy or cannot classify (a wrapper script) keeps its declared class and goes through admission unchanged: self-declaring light never skips it.
 - The queue has no amend operation: correcting a queued entry means cancelling your own and resubmitting. A resubmitted job whose key
   no longer clashes with the head is eligible for the bounded backfill at once instead of waiting behind it.
 
