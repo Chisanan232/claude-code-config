@@ -927,6 +927,37 @@ def save_state(path, state):
         _write_private(p2_path(path), {k: state[k] for k in P2_KEYS if k in state})
 
 
+def astate_path(path):
+    """The adaptive sub-state lives beside the latch file, never inside it: a checkout without this layer rewrites the latch file with
+    its own keys on every check (the same lesson as the P2 sidecar), which would erase it."""
+    p = pathlib.Path(path)
+    return p.with_name(p.name + ".adaptive")
+
+
+def load_astate(path):
+    """(adaptive state, problem). Missing = clean start. Unreadable or malformed = a fresh state plus a problem, which refuses that check."""
+    try:
+        fd = os.open(str(astate_path(path)), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return new_astate(), None
+    except OSError as exc:
+        return new_astate(), f"adaptive state unreadable: {exc.strerror or type(exc).__name__}"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return new_astate(), "adaptive state is not a regular file"
+        raw = os.read(fd, MAX_STATE_BYTES + 1)
+        d = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_STATE_BYTES else None
+    except (OSError, ValueError, UnicodeDecodeError, OverflowError):
+        d = None
+    finally:
+        os.close(fd)
+    return (d, None) if valid_astate(d) else (new_astate(), "adaptive state corrupt: reset")
+
+
+def save_astate(path, a):
+    _write_private(astate_path(path), a)
+
+
 # ---- disk gate composition -------------------------------------------------------------------------------------------
 def disk_gate(weight, run=subprocess.run):
     """Ask the EXISTING SPE-109 gate. Anything other than rc 0 refuses. Returns (admit, message)."""
@@ -977,7 +1008,7 @@ def read_lane_cap():
 
 
 # ---- CLI -------------------------------------------------------------------------------------------------------------
-def assess(weight, window, state_path, memory_only, deps):
+def assess(weight, window, state_path, memory_only, deps, critical=False):
     s1 = deps["sample"]()
     deps["sleep"](window)
     s2 = deps["sample"]()
@@ -989,18 +1020,37 @@ def assess(weight, window, state_path, memory_only, deps):
             with deps["lock"](state_path):
                 state, problem = load_state(state_path)
                 verdict, new_state = decide(weight, m, state, deps["now"]())
+                astate, aproblem = load_astate(state_path)
+                shadow, new_astate_ = adaptive_decide(
+                    m, [(s1.get("time"), s1.get("pressure_level")), (s2.get("time"), s2.get("pressure_level"))],
+                    astate, deps["now"](), critical, s2.get("cpus"))
+                for bad in (problem, aproblem):
+                    if bad:
+                        shadow["admit"] = False
+                        shadow["reasons"] = shadow["reasons"] + [bad]
                 if problem:
                     verdict["admit"] = False
                     verdict["reasons"] = verdict["reasons"] + [problem]
                 try:
                     save_state(state_path, new_state)
+                    save_astate(state_path, new_astate_)
                 except OSError as exc:   # a refusal that cannot be remembered must not become an admission
                     verdict["admit"] = False
                     verdict["reasons"] = verdict["reasons"] + [f"state unwritable ({exc.strerror or type(exc).__name__}): heavy work fails closed"]
+                    shadow["admit"] = False
+                    shadow["reasons"] = shadow["reasons"] + ["state unwritable: heavy work fails closed"]
         except OSError as exc:
             verdict, _ = decide(weight, m, {"latched": True}, deps["now"]())
             verdict["admit"] = False
             verdict["reasons"] = verdict["reasons"] + [f"{exc}: heavy work fails closed"]
+            shadow = {"admit": False, "mode": None, "target_mode": None, "mode_signals": [], "reasons": [f"{exc}: heavy work fails closed"],
+                      "warnings": [], "concurrency_hint": None, "swap_growth_mib_min": None, "declared_critical": bool(critical)}
+        verdict["policy"] = enforce_choice(deps.get("env"))
+        verdict["old"] = {"admit": verdict["admit"], "reasons": list(verdict["reasons"])}
+        if verdict["policy"] == "adaptive":   # the adaptive rules decide; the disk gate below still has the last word
+            verdict["admit"], verdict["reasons"] = shadow["admit"], list(shadow["reasons"])
+            verdict["warnings"] = verdict.get("warnings", []) + list(shadow["warnings"])
+        verdict["adaptive"] = dict(shadow, shadow=verdict["policy"] == "old")
     else:
         verdict, _ = decide(weight, m, None, deps["now"]())
     verdict["idle_orphans"] = [{k: r.get(k) for k in ("pid", "comm", "age_s", "cwd")} for r in m.get("idle_procs") or []]
@@ -1012,6 +1062,11 @@ def assess(weight, window, state_path, memory_only, deps):
         if not ok:
             verdict["admit"] = False
             verdict["reasons"] = verdict["reasons"] + [f"disk gate: {msg}"]
+    if weight == "heavy":   # the record carries the final outcome of whichever rules decided, after the disk gate
+        (deps.get("shadow_log") or append_shadow_log)(pathlib.Path(state_path).parent / "shadow.jsonl", {
+            "ts": deps["now"](), "policy": verdict["policy"], "admit": verdict["admit"], "old": verdict["old"],
+            "adaptive": {k: verdict["adaptive"].get(k) for k in ("admit", "mode", "target_mode", "mode_signals", "reasons", "swap_growth_mib_min", "declared_critical")},
+            "disk_gate_admit": (verdict.get("disk_gate") or {}).get("admit"), "memory": verdict["memory"]})
     return verdict
 
 
@@ -1023,6 +1078,7 @@ def main(argv=None, deps=None):
     c = sub.add_parser("check")
     c.add_argument("--weight", required=True, choices=("heavy", "light"))
     c.add_argument("--memory-only", action="store_true")
+    c.add_argument("--critical", action="store_true", help="declare this task critical (the only heavy task admitted in mode high-pressure)")
     s = sub.add_parser("status")
     for p in (c, s):
         p.add_argument("--json", action="store_true")
@@ -1035,7 +1091,7 @@ def main(argv=None, deps=None):
         v.pop("admit")
         v["weight"] = None
     else:
-        v = assess(a.weight, window, a.state, a.memory_only, d)
+        v = assess(a.weight, window, a.state, a.memory_only, d, critical=a.critical)
     if a.json:
         print(json.dumps(v, indent=1))
     else:
@@ -1047,6 +1103,13 @@ def main(argv=None, deps=None):
             print("  reason:", r)
         for w in v.get("warnings", []):
             print("  note:", w)
+        ad = v.get("adaptive")
+        if ad:
+            print(f"  {'shadow' if ad['shadow'] else 'enforced'} adaptive: {'ADMIT' if ad['admit'] else 'REFUSE'} mode={ad['mode']} (decides: {v['policy']})")
+            for r in ad["reasons"] if ad["shadow"] else []:
+                print("    adaptive reason:", r)
+            if ad.get("concurrency_hint"):
+                print("    concurrency_hint:", json.dumps(ad["concurrency_hint"], sort_keys=True))
     return 0 if a.cmd == "status" or v["admit"] else REFUSE_RC
 
 
