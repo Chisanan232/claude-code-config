@@ -712,6 +712,8 @@ def classify_mode(m, l4_sustained, l4_count):
         why.append(f"compressor {cr:.0%} >= {hp['compressor_ratio']:.0%} at pressure level {lvl}")
     if warn and lpc is not None and lpc >= hp["load_per_core"]:
         why.append(f"load per core {lpc:.1f} >= {hp['load_per_core']:g} at pressure level {lvl}")
+    if lpc is not None and lpc >= ENTER["load_per_core_heavy"]:
+        why.append(f"load per core {lpc:.1f} >= {ENTER['load_per_core_heavy']:g} (the old refusal bound, at any pressure level)")
     if l4_count >= 2:
         why.append(f"memory pressure level 4 seen in {l4_count} consecutive samples (not yet sustained)")
     if why:
